@@ -690,10 +690,18 @@ router.post('/specialist-payments/calculate', requireRoles(ROLES.FINANCE_ACCOUNT
 
       // Procedure count for FIXED_FEE_PER_PROCEDURE rules
       const procRes = await client.query(
-        `SELECT COALESCE(SUM(tpi.session_count), 1)::int AS proc_count
-         FROM treatment_plans tp
-         JOIN treatment_plan_items tpi ON tpi.plan_id = tp.plan_id
-         WHERE tp.case_id = $1 AND tp.approval_status = 'APPROVED'`,
+        `SELECT GREATEST(
+           COALESCE((
+             SELECT SUM(tpi.session_count)
+             FROM treatment_plans tp
+             JOIN treatment_plan_items tpi ON tpi.plan_id = tp.plan_id
+             WHERE tp.case_id = $1 AND tp.approval_status = 'APPROVED'
+           ), 0),
+           COALESCE((
+             SELECT COUNT(*) FROM clinical_records WHERE case_id = $1
+           ), 0),
+           1
+         )::int AS proc_count`,
         [input.caseId]
       );
       const procCount = Math.max(1, Number(procRes.rows[0]?.proc_count || 1));

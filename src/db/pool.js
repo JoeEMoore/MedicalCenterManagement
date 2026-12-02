@@ -1,7 +1,10 @@
 import pg from 'pg';
 import { config } from '../config.js';
 
-const { Pool } = pg;
+const { Pool, types } = pg;
+
+// Parse PostgreSQL BIGINT (OID 20) as JS integers so IDs and counts match Zod number schemas
+types.setTypeParser(20, (val) => (val === null ? null : parseInt(val, 10)));
 
 export const pool = new Pool({
   connectionString: config.databaseUrl,

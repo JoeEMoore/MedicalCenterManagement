@@ -338,8 +338,8 @@ router.post('/:id/reminders/dispatch', requireRoles(ROLES.ADMIN_RECEPTIONIST, RO
 
         const { rows } = await client.query(
           `UPDATE appointment_reminders
-           SET delivery_status = $2,
-               sent_at = CASE WHEN $2 = 'SENT' THEN now() ELSE NULL END,
+           SET delivery_status = $2::varchar,
+               sent_at = CASE WHEN $2::text = 'SENT' THEN now() ELSE NULL END,
                provider_response = $3
            WHERE reminder_id = $1
            RETURNING *`,

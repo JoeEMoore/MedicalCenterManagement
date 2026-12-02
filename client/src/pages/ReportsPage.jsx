@@ -146,12 +146,12 @@ export function ReportsPage() {
             </thead>
             <tbody className="divide-y divide-slate-100">
               {rows.map((r) => (
-                <tr key={r.specialist_payment_id}>
+                <tr key={r.payment_code}>
                   <td className="px-4 py-2.5 font-mono font-bold">{r.payment_code}</td>
                   <td className="px-4 py-2.5">{r.specialist_name}</td>
                   <td className="px-4 py-2.5">{r.specialty_name}</td>
                   <td className="px-4 py-2.5">{r.case_code} / {r.audit_code}</td>
-                  <td className="px-4 py-2.5">{formatEuro(r.base_actual_cost)}</td>
+                  <td className="px-4 py-2.5">{formatEuro(r.eligible_amount)}</td>
                   <td className="px-4 py-2.5 font-bold text-emerald-700">{formatEuro(r.calculated_amount)}</td>
                   <td className="px-4 py-2.5"><StatusBadge status={r.status} /></td>
                 </tr>

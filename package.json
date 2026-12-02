@@ -13,8 +13,8 @@
     "start": "node src/server.js",
     "build:client": "npm --prefix client install && npm --prefix client run build",
     "build": "npm run build:client",
-    "test": "node --test tests/*.test.js",
-    "test:db": "NODE_ENV=test node --test tests/*.test.js"
+    "test": "NODE_ENV=test node --test --test-concurrency=1 tests/*.test.js",
+    "test:db": "NODE_ENV=test node --test --test-concurrency=1 tests/*.test.js"
   },
   "dependencies": {
     "ajv": "^8.17.1",

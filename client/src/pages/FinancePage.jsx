@@ -533,27 +533,37 @@ export function FinancePage({ user }) {
               </thead>
               <tbody className="divide-y divide-slate-100">
                 {payments.map((p) => (
-                  <tr key={p.specialist_payment_id}>
+                  <tr key={p.payment_id}>
                     <td className="px-4 py-2.5 font-mono font-bold">{p.payment_code}</td>
                     <td className="px-4 py-2.5">{p.case_code} · <span className="font-mono text-xs">{p.audit_code}</span></td>
                     <td className="px-4 py-2.5">{p.specialist_name} ({p.specialty_name})</td>
-                    <td className="px-4 py-2.5">{formatEuro(p.base_actual_cost)}</td>
+                    <td className="px-4 py-2.5">{formatEuro(p.eligible_amount)}</td>
                     <td className="px-4 py-2.5 text-xs">
-                      {p.applied_rate_percentage ? `${p.applied_rate_percentage}%` : formatEuro(p.applied_fixed_amount)}
+                      {p.calculation_basis === 'PERCENTAGE_OF_ACTUAL_COST' ? `${p.applied_rate}%` : `${formatEuro(p.applied_rate)} (${p.calculation_basis})`}
                     </td>
                     <td className="px-4 py-2.5 font-bold text-emerald-700">{formatEuro(p.calculated_amount)}</td>
                     <td className="px-4 py-2.5"><StatusBadge status={p.status} /></td>
                     {isFinance && (
                       <td className="px-4 py-2.5 space-x-2">
                         {p.status === 'CALCULATED' && (
-                          <button type="button" onClick={() => runAction(() => apiRequest(`/finance/specialist-payments/${p.specialist_payment_id}/approve`, { method: 'PATCH' }), 'Payment approved.')}
+                          <button type="button" onClick={() => runAction(() => apiRequest(`/finance/specialist-payments/${p.payment_id}/approve`, { method: 'PATCH' }), 'Payment approved.')}
                             className="text-xs px-2.5 py-1 rounded bg-blue-600 text-white font-medium">
                             Approve
                           </button>
                         )}
                         {p.status === 'APPROVED' && (
-                          <button type="button" onClick={() => runAction(() => apiRequest(`/finance/specialist-payments/${p.specialist_payment_id}/mark-paid`, { method: 'PATCH' }), 'Payment marked PAID.')}
-                            className="inline-flex items-center gap-1 text-xs px-2.5 py-1 rounded bg-emerald-600 text-white font-medium">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const ref = window.prompt('Enter bank/payroll transfer reference:', `PAYREF-${p.payment_code}`);
+                              if (!ref) return;
+                              runAction(
+                                () => apiRequest(`/finance/specialist-payments/${p.payment_id}/mark-paid`, { method: 'PATCH', body: { paymentReference: ref } }),
+                                'Payment recorded as paid.'
+                              );
+                            }}
+                            className="inline-flex items-center gap-1 text-xs px-2.5 py-1 rounded bg-emerald-600 text-white font-medium"
+                          >
                             <CheckCircle2 className="w-3 h-3" /> Mark Paid
                           </button>
                         )}

@@ -1,7 +1,7 @@
 import { config } from '../config.js';
 import { pool, withTransaction } from '../db/pool.js';
 import { writeAuditLog } from '../utils/audit.js';
-import { conflict, lockedError, notFound } from '../utils/errors.js';
+import { badRequest, conflict, lockedError, notFound } from '../utils/errors.js';
 
 export async function getConfiguredLeaseMinutes(db = pool) {
   const { rows } = await db.query(
@@ -269,7 +269,7 @@ export async function releasePatientLock({ patientId, userId, lockToken, ipAddre
 
 export async function overridePatientLock({ patientId, adminUserId, reason, ipAddress = null }) {
   if (!reason || reason.trim().length < 5) {
-    throw lockedError('An explicit override reason (at least 5 characters) is required.', null, 'OVERRIDE_REASON_REQUIRED');
+    throw badRequest('An explicit override reason (at least 5 characters) is required.');
   }
   return withTransaction(async (client) => {
     await expireStaleLocksForPatient(client, patientId);

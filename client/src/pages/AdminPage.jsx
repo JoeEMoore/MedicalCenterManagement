@@ -34,8 +34,9 @@ export function AdminPage({ user }) {
         setSpecialties(spRes.specialties);
         setSettings(stRes.settings);
         const lease = stRes.settings.find((s) => s.setting_key === 'record_lock_lease_minutes');
-        if (lease?.setting_value?.minutes) {
-          setLeaseMinutes(String(lease.setting_value.minutes));
+        if (lease?.setting_value !== undefined && lease?.setting_value !== null) {
+          const val = typeof lease.setting_value === 'object' ? lease.setting_value.minutes : lease.setting_value;
+          if (val) setLeaseMinutes(String(val));
         }
       }
     } catch (err) {
@@ -87,7 +88,7 @@ export function AdminPage({ user }) {
     try {
       await apiRequest('/admin/settings/record_lock_lease_minutes', {
         method: 'PATCH',
-        body: { settingValue: { minutes: Number(leaseMinutes) } },
+        body: { settingValue: Number(leaseMinutes) },
       });
       setNotice(`Lock lease duration updated to ${leaseMinutes} minutes.`);
       await loadData();
