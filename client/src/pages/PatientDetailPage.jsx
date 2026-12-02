@@ -707,7 +707,7 @@ export function PatientDetailPage({ patientId, user, onBack }) {
         {/* Consolidated Patient Financial Summary (Appendix E) */}
         <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-sm space-y-3">
           <h2 className="font-semibold text-slate-900 flex items-center gap-2">
-            <Receipt className="w-4 h-4 text-emerald-600" /> Financial Summary
+            <Receipt className="w-4 h-4 text-emerald-600" /> Consolidated Financial Summary
           </h2>
           {financialSummary ? (
             <div className="space-y-1.5 text-sm">

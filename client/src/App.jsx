@@ -25,6 +25,9 @@ export function App() {
   const [booting, setBooting] = useState(true);
   const [page, setPage] = useState('dashboard');
   const [selectedPatientId, setSelectedPatientId] = useState(null);
+  const [specialties, setSpecialties] = useState([]);
+  const [specialists, setSpecialists] = useState([]);
+  const [rooms, setRooms] = useState([]);
 
   useEffect(() => {
     const token = getStoredToken();
@@ -37,6 +40,19 @@ export function App() {
       .catch(() => setStoredToken(null))
       .finally(() => setBooting(false));
   }, []);
+
+  useEffect(() => {
+    if (!user) return;
+    Promise.all([
+      apiRequest('/specialties').catch(() => ({ specialties: [] })),
+      apiRequest('/specialties/directory/specialists').catch(() => ({ specialists: [] })),
+      apiRequest('/specialties/directory/rooms').catch(() => ({ rooms: [] })),
+    ]).then(([sp, dr, rm]) => {
+      setSpecialties(sp.specialties || []);
+      setSpecialists(dr.specialists || []);
+      setRooms(rm.rooms || []);
+    });
+  }, [user?.userId]);
 
   const handleLogout = async () => {
     try {
@@ -57,7 +73,7 @@ export function App() {
   if (!user) {
     return (
       <LoginPage
-        onLogin={(loggedInUser) => {
+        onLoggedIn={(loggedInUser) => {
           setUser(loggedInUser);
           setPage('dashboard');
           setSelectedPatientId(null);
@@ -147,8 +163,10 @@ export function App() {
 
       {/* Main Content */}
       <main className="flex-1 p-5 md:p-7 overflow-y-auto max-w-7xl w-full mx-auto">
-        {page === 'dashboard' && <DashboardPage user={user} onOpenPatient={openPatient} />}
-        {page === 'patients' && <PatientsPage user={user} onOpenPatient={openPatient} />}
+        {page === 'dashboard' && <DashboardPage user={user} onNavigatePatient={openPatient} />}
+        {page === 'patients' && (
+          <PatientsPage user={user} specialties={specialties} onSelectPatient={openPatient} />
+        )}
         {page === 'patient-detail' && selectedPatientId && (
           <PatientDetailPage
             patientId={selectedPatientId}
@@ -159,7 +177,14 @@ export function App() {
             }}
           />
         )}
-        {page === 'appointments' && <AppointmentsPage user={user} onOpenPatient={openPatient} />}
+        {page === 'appointments' && (
+          <AppointmentsPage
+            user={user}
+            specialists={specialists}
+            rooms={rooms}
+            onNavigatePatient={openPatient}
+          />
+        )}
         {page === 'finance' && <FinancePage user={user} />}
         {page === 'reports' && <ReportsPage />}
         {page === 'admin' && <AdminPage user={user} />}
