@@ -14,13 +14,16 @@ Use the quick-role buttons or type a username (`receptionist`, `dr.brown`, `dr.w
 
 ## 2. Concurrent edit lock (demo)
 
-1. As **dr.brown**, open **Patients → PAT-0001 John Smith**.
-2. Click **Acquire edit lock (15 min)**. Banner turns green.
-3. As **dr.wilson** (second browser or after sign-out), open the same patient. You should see a **locked / read-only** banner with Brown’s name and expiry. Viewing still works; edits require the lock.
-4. As Brown, click **Release lock**. Wilson can then acquire it.
-5. If a lock is not released, it expires after **15 minutes** and another user can take over.
+**Policy:** Read-only viewing **is allowed** while another user holds the edit lock.
 
-Writes to the patient record require the `X-Lock-Token` from the holder’s acquire response (the UI sends this automatically).
+1. As **dr.brown**, open **Patients → PAT-0001 John Smith**.
+2. Click **Acquire edit lock**. Banner turns green.
+3. As **dr.wilson** (second browser or after sign-out), open the same patient. You should see an **in use / read-only** banner with Brown’s name and expiry, plus next steps: **wait** or **Request access**.
+4. Wilson may click **Request access** (logged for the holder). Viewing still works; edits require the lock.
+5. As Brown, click **Release lock**. Wilson can then acquire it.
+6. If a lock is not released, it expires after the configurable lease (**15 minutes** default in `system_settings.lock_lease_minutes`).
+
+Writes require `X-Lock-Token` plus matching patient `version` (optimistic concurrency).
 
 ---
 
@@ -55,11 +58,12 @@ On **Finance**, confirm Appendix E figures for `PAT-0001`:
 | Estimated (DEN+POD) | €340 |
 | Actual | €300 |
 | Remaining budget | €200 |
+| Invoiced | €300 |
 | Paid | €250 |
 | Outstanding | €50 |
 | PAY-001 / PAY-002 | €108 / €72 at 60% |
 
-Change the rate with `PATCH /api/finance/specialties/DENTISTRY/rate` `{ "ratePercent": 60 }` (finance/sysadmin) before calculating new case payouts.
+Use **Reports** for case/period finance. Payment rules: `%` or fixed fee via `PATCH /api/finance/specialties/:code/payment-rule`.
 
 ---
 

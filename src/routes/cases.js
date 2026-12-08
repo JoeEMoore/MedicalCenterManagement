@@ -125,7 +125,7 @@ router.patch('/:caseId/status', requireRoles('DENTIST', 'PODIATRIST', 'OTHER_SPE
 router.post('/:caseId/records', requireRoles('DENTIST', 'PODIATRIST', 'OTHER_SPECIALIST', 'SYSTEM_ADMIN'), async (req, res, next) => {
   try {
     const caseId = Number(req.params.caseId);
-    const { visitDate, observations, doctorNotes, specialtyData } = req.body || {};
+    const { visitDate, observations, doctorNotes, progressNotes, specialtyData } = req.body || {};
 
     const c = await pool.query(
       `SELECT c.*, s.code AS specialty_code, c.patient_id
@@ -137,7 +137,6 @@ router.post('/:caseId/records', requireRoles('DENTIST', 'PODIATRIST', 'OTHER_SPE
     await assertSpecialtyClinicalAccess(req.user, c.rows[0].specialty_code);
     await requireLockToken(c.rows[0].patient_id, req.user.userId, req.headers['x-lock-token']);
 
-    // Light validation for dentistry / podiatry JSON fields
     const data = specialtyData || {};
     if (c.rows[0].specialty_code === 'DENTISTRY' && !data.treatment_type) {
       throw badRequest('Dentistry specialty_data.treatment_type is required');
@@ -147,10 +146,10 @@ router.post('/:caseId/records', requireRoles('DENTIST', 'PODIATRIST', 'OTHER_SPE
     }
 
     const { rows } = await pool.query(
-      `INSERT INTO clinical_records (case_id, visit_date, observations, doctor_notes, specialty_data)
-       VALUES ($1, COALESCE($2::date, CURRENT_DATE), $3, $4, $5::jsonb)
+      `INSERT INTO clinical_records (case_id, visit_date, observations, doctor_notes, progress_notes, specialty_data)
+       VALUES ($1, COALESCE($2::date, CURRENT_DATE), $3, $4, $5, $6::jsonb)
        RETURNING *`,
-      [caseId, visitDate || null, observations || null, doctorNotes || null, JSON.stringify(data)]
+      [caseId, visitDate || null, observations || null, doctorNotes || null, progressNotes || doctorNotes || null, JSON.stringify(data)]
     );
     res.status(201).json({ record: rows[0] });
   } catch (err) {
@@ -161,7 +160,7 @@ router.post('/:caseId/records', requireRoles('DENTIST', 'PODIATRIST', 'OTHER_SPE
 router.post('/:caseId/plans', requireRoles('DENTIST', 'PODIATRIST', 'OTHER_SPECIALIST', 'SYSTEM_ADMIN'), async (req, res, next) => {
   try {
     const caseId = Number(req.params.caseId);
-    const { summary, estimatedCost } = req.body || {};
+    const { summary, estimatedCost, plannedSessions } = req.body || {};
     if (!summary || estimatedCost == null) throw badRequest('summary and estimatedCost are required');
     if (Number(estimatedCost) < 0) throw badRequest('estimatedCost must be >= 0');
 
@@ -174,13 +173,12 @@ router.post('/:caseId/plans', requireRoles('DENTIST', 'PODIATRIST', 'OTHER_SPECI
     await assertSpecialtyClinicalAccess(req.user, c.rows[0].specialty_code);
 
     const { rows } = await pool.query(
-      `INSERT INTO treatment_plans (case_id, summary, estimated_cost, approval_status)
-       VALUES ($1, $2, $3, 'PROPOSED')
+      `INSERT INTO treatment_plans (case_id, summary, planned_sessions, estimated_cost, approval_status)
+       VALUES ($1, $2, COALESCE($3, 1), $4, 'PROPOSED')
        RETURNING *`,
-      [caseId, summary, estimatedCost]
+      [caseId, summary, plannedSessions || 1, estimatedCost]
     );
 
-    // Simple over-budget warning vs patient budget
     const finance = await pool.query(
       `SELECT COALESCE(SUM(approved_amount), 0) AS budget
        FROM budgets WHERE patient_id = $1 AND scope = 'PATIENT'`,
@@ -193,8 +191,11 @@ router.post('/:caseId/plans', requireRoles('DENTIST', 'PODIATRIST', 'OTHER_SPECI
       [c.rows[0].patient_id]
     );
     const overBudget = Number(estTotal.rows[0].total) > Number(finance.rows[0].budget);
+    const overBudgetWarning = overBudget
+      ? `Total estimates €${Number(estTotal.rows[0].total).toFixed(2)} exceed approved budget €${Number(finance.rows[0].budget).toFixed(2)}`
+      : null;
 
-    res.status(201).json({ plan: rows[0], overBudgetWarning: overBudget });
+    res.status(201).json({ plan: rows[0], overBudget, overBudgetWarning });
   } catch (err) {
     next(err);
   }
