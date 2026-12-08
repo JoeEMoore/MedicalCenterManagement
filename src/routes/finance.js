@@ -178,9 +178,9 @@ router.patch('/specialist-payments/:paymentId/status', requireRoles('FINANCE_ACC
     if (!['APPROVED', 'PAID', 'CANCELLED'].includes(status)) throw badRequest('Invalid status');
     const { rows } = await pool.query(
       `UPDATE specialist_payments SET
-         status = $2,
-         approved_by_user_id = CASE WHEN $2 IN ('APPROVED','PAID') THEN COALESCE(approved_by_user_id, $3) ELSE approved_by_user_id END,
-         approved_at = CASE WHEN $2 IN ('APPROVED','PAID') THEN COALESCE(approved_at, now()) ELSE approved_at END,
+         status = $2::text,
+         approved_by_user_id = CASE WHEN $2::text IN ('APPROVED','PAID') THEN COALESCE(approved_by_user_id, $3) ELSE approved_by_user_id END,
+         approved_at = CASE WHEN $2::text IN ('APPROVED','PAID') THEN COALESCE(approved_at, now()) ELSE approved_at END,
          payment_reference = COALESCE($4, payment_reference)
        WHERE payment_id = $1 RETURNING *`,
       [paymentId, status, req.user.userId, paymentReference || null]

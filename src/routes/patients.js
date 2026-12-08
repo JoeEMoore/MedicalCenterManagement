@@ -100,6 +100,14 @@ router.get('/:patientId', async (req, res, next) => {
 
     const finance = await getPatientFinancialSummary(patientId);
     const caseFinance = await getCaseFinancialBreakdown(patientId);
+    const plans = await pool.query(
+      `SELECT tp.*, c.case_code
+       FROM treatment_plans tp
+       JOIN cases c ON c.case_id = tp.case_id
+       WHERE c.patient_id = $1
+       ORDER BY tp.created_at DESC`,
+      [patientId]
+    );
     const appointments = await pool.query(
       `SELECT a.*, u.full_name AS specialist_name, s.name AS department_name
        FROM appointments a
@@ -128,6 +136,7 @@ router.get('/:patientId', async (req, res, next) => {
           }
         : { isLocked: false, waitingRequests: waiting.rows },
       cases: cases.rows,
+      treatmentPlans: plans.rows,
       clinicalRecords: clinical,
       attachments: attachments.rows,
       appointments: appointments.rows,

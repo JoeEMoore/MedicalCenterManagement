@@ -238,7 +238,8 @@ function renderShell(content) {
   shell.querySelector('#main').appendChild(content);
   if (state.error) shell.querySelector('#main').prepend(el(`<div class="banner error">${esc(state.error)}</div>`));
   if (state.notice) {
-    shell.querySelector('#main').prepend(el(`<div class="banner lock-free">${esc(state.notice)}</div>`));
+    const warn = /exceed|over.?budget|warning/i.test(state.notice);
+    shell.querySelector('#main').prepend(el(`<div class="banner ${warn ? 'lock-held' : 'lock-free'}">${esc(state.notice)}</div>`));
     state.notice = null;
   }
   root.appendChild(shell);
@@ -246,7 +247,12 @@ function renderShell(content) {
 
 async function openPatient(id) {
   state.page = 'patient';
-  state.patientDetail = await api(`/patients/${id}`);
+  const [detail, specialties] = await Promise.all([
+    api(`/patients/${id}`),
+    api('/admin/specialties').catch(() => ({ specialties: state.specialties || [] })),
+  ]);
+  state.specialties = specialties.specialties || state.specialties || [];
+  state.patientDetail = detail;
   const lock = state.patientDetail.lock;
   if (lock?.isLocked && lock.lockedByUserId === state.user.userId) startLockPoll(id);
   else stopLockPoll();
@@ -479,6 +485,7 @@ function renderPatientDetail() {
   }
 
   const f = d.finance || {};
+  const rem = Number(f.remaining_budget);
   wrap.appendChild(el(`<div class="panel"><h3>Financial summary</h3>
     <div class="row">
       <span>Budget ${money(f.approved_budget)}</span>
@@ -489,8 +496,19 @@ function renderPatientDetail() {
       <span><strong>Outstanding ${money(f.outstanding_balance)}</strong></span>
       <span>Remaining budget ${money(f.remaining_budget)}</span>
     </div>
+    ${Number.isFinite(rem) && rem < 0 ? `<div class="banner lock-held" style="margin-top:0.75rem">Budget overrun: remaining budget is ${money(rem)} (actuals exceed approved budget).</div>` : ''}
     <table style="margin-top:0.75rem"><thead><tr><th>Case</th><th>Est</th><th>Act</th><th>Var</th><th>Invoiced</th><th>Paid</th><th>Out</th></tr></thead>
     <tbody>${(d.caseFinance || []).map((c) => `<tr><td>${esc(c.case_code)}</td><td>${money(c.estimated)}</td><td>${money(c.actual)}</td><td>${money(c.variance)}</td><td>${money(c.invoiced)}</td><td>${money(c.paid)}</td><td>${money(c.outstanding)}</td></tr>`).join('')}</tbody></table>
+  </div>`));
+
+  wrap.appendChild(el(`<div class="panel"><h3>Treatment plans</h3>
+    <table><thead><tr><th>Case</th><th>Summary</th><th>Sessions</th><th>Estimated</th><th>Approval</th></tr></thead>
+    <tbody>${(d.treatmentPlans || []).length
+      ? (d.treatmentPlans || []).map((tp) => `<tr>
+          <td>${esc(tp.case_code)}</td><td>${esc(tp.summary || '')}</td>
+          <td>${esc(tp.planned_sessions)}</td><td>${money(tp.estimated_cost)}</td>
+          <td>${esc(tp.approval_status)}</td></tr>`).join('')
+      : '<tr><td colspan="5" class="muted">No treatment plans yet.</td></tr>'}</tbody></table>
   </div>`));
 
   const casesPanel = el(`<div class="panel"><h3>Cases</h3>
@@ -527,14 +545,19 @@ function renderPatientDetail() {
   const tools = casesPanel.querySelector('#caseTools');
   if (holding && ['DENTIST', 'PODIATRIST', 'SYSTEM_ADMIN'].includes(state.user.role)) {
     const specialtyDefault = state.user.role === 'DENTIST' ? 'DENTISTRY' : state.user.role === 'PODIATRIST' ? 'PODIATRY' : 'DENTISTRY';
+    const specialtyOpts = (state.specialties || []).length
+      ? state.specialties.map((s) => `<option value="${esc(s.code)}">${esc(s.code)} — ${esc(s.name)}</option>`).join('')
+      : '<option value="DENTISTRY">DENTISTRY</option><option value="PODIATRY">PODIATRY</option>';
     const createCase = el(`<div class="panel nested"><h3>New case</h3>
       <div class="grid-2">
         <div class="field"><label>Specialty</label>
-          <select id="ncspec"><option value="DENTISTRY">DENTISTRY</option><option value="PODIATRY">PODIATRY</option></select></div>
+          <select id="ncspec">${specialtyOpts}</select></div>
         <div class="field"><label>Diagnosis</label><input id="ncdiag" /></div>
       </div>
       <button class="primary" id="ncbtn">Create case</button></div>`);
-    createCase.querySelector('#ncspec').value = specialtyDefault;
+    if ([...createCase.querySelector('#ncspec').options].some((o) => o.value === specialtyDefault)) {
+      createCase.querySelector('#ncspec').value = specialtyDefault;
+    }
     createCase.querySelector('#ncbtn').onclick = async () => {
       try {
         const res = await api('/cases', {
@@ -786,7 +809,7 @@ function renderAppointments() {
     <div class="row" style="margin-bottom:0.75rem">
       <button class="primary" id="dispatch" type="button">Dispatch mock reminders</button>
     </div>
-    <table><thead><tr><th>Code</th><th>Patient</th><th>Specialist</th><th>Dept</th><th>When</th><th>Status</th><th>Reminder</th><th></th></tr></thead>
+    <table><thead><tr><th>Code</th><th>Patient</th><th>Specialist</th><th>Dept</th><th>When</th><th>Dur</th><th>Type</th><th>Status</th><th>Reminder</th><th></th></tr></thead>
     <tbody></tbody></table>
     <div id="sched"></div></div>`);
 
@@ -794,33 +817,47 @@ function renderAppointments() {
     const tr = el(`<tr>
       <td>${esc(a.appointment_code)}</td><td>${esc(a.patient_code)} ${esc(a.patient_name)}</td>
       <td>${esc(a.specialist_name)}</td><td>${esc(a.department_name || a.specialty_code || '')}</td>
-      <td>${new Date(a.scheduled_start).toLocaleString()}</td><td>${esc(a.status)}</td>
+      <td>${new Date(a.scheduled_start).toLocaleString()}</td>
+      <td>${esc(a.duration_minutes || '—')}m</td><td>${esc(a.appointment_type || '—')}</td>
+      <td>${esc(a.status)}</td>
       <td>${esc(a.reminder_channel || '—')} / ${a.reminder_lead_minutes}m / ${esc(a.reminder_status)}</td>
       <td class="row"></td></tr>`);
     const cell = tr.querySelector('td:last-child');
-    if (['ADMIN_RECEPTIONIST', 'SYSTEM_ADMIN'].includes(state.user.role) && !['CANCELLED', 'COMPLETED'].includes(a.status)) {
-      const reschedWrap = el(`<span class="row"><input type="datetime-local" value="${toLocalInputValue(a.scheduled_start)}" style="width:auto" /><button type="button">Reschedule</button></span>`);
-      reschedWrap.querySelector('button').onclick = async () => {
-        try {
-          const local = reschedWrap.querySelector('input').value;
-          await api(`/appointments/${a.appointment_id}/reschedule`, {
-            method: 'PATCH',
-            body: { scheduledStart: new Date(local).toISOString() },
-          });
-          state.notice = `Rescheduled ${a.appointment_code}`;
-          await refreshPage();
-        } catch (e) { showFormError(e.message); }
-      };
-      const cancel = el(`<button type="button">Cancel</button>`);
-      cancel.onclick = async () => {
-        try {
-          await api(`/appointments/${a.appointment_id}/status`, { method: 'PATCH', body: { status: 'CANCELLED' } });
-          state.notice = `Cancelled ${a.appointment_code}`;
-          await refreshPage();
-        } catch (e) { showFormError(e.message); }
-      };
-      cell.appendChild(reschedWrap);
-      cell.appendChild(cancel);
+    const canManageAppts = ['ADMIN_RECEPTIONIST', 'SYSTEM_ADMIN'].includes(state.user.role);
+    const canSpecialistStatus = ['DENTIST', 'PODIATRIST'].includes(state.user.role);
+    if ((canManageAppts || canSpecialistStatus) && !['CANCELLED'].includes(a.status)) {
+      if (canManageAppts && a.status !== 'COMPLETED') {
+        const reschedWrap = el(`<span class="row"><input type="datetime-local" value="${toLocalInputValue(a.scheduled_start)}" style="width:auto" /><button type="button">Reschedule</button></span>`);
+        reschedWrap.querySelector('button').onclick = async () => {
+          try {
+            const local = reschedWrap.querySelector('input').value;
+            await api(`/appointments/${a.appointment_id}/reschedule`, {
+              method: 'PATCH',
+              body: { scheduledStart: new Date(local).toISOString() },
+            });
+            state.notice = `Rescheduled ${a.appointment_code}`;
+            await refreshPage();
+          } catch (e) { showFormError(e.message); }
+        };
+        cell.appendChild(reschedWrap);
+      }
+      const nextStatuses = [];
+      if (canManageAppts || canSpecialistStatus) {
+        if (a.status === 'PENDING') nextStatuses.push('CONFIRMED', 'CANCELLED', 'MISSED');
+        if (a.status === 'CONFIRMED') nextStatuses.push('COMPLETED', 'CANCELLED', 'MISSED');
+        if (a.status === 'MISSED' && canManageAppts) nextStatuses.push('CANCELLED');
+      }
+      nextStatuses.forEach((st) => {
+        const b = el(`<button type="button">${st === 'CANCELLED' ? 'Cancel' : st.charAt(0) + st.slice(1).toLowerCase()}</button>`);
+        b.onclick = async () => {
+          try {
+            await api(`/appointments/${a.appointment_id}/status`, { method: 'PATCH', body: { status: st } });
+            state.notice = `${a.appointment_code} → ${st}`;
+            await refreshPage();
+          } catch (e) { showFormError(e.message); }
+        };
+        cell.appendChild(b);
+      });
     }
     panel.querySelector('tbody').appendChild(tr);
   });
@@ -845,6 +882,8 @@ function renderAppointments() {
         <div class="field"><label>Duration min</label><input id="sdur" value="30" /></div>
         <div class="field"><label>Type</label><input id="stype" value="Consultation" /></div>
         <div class="field"><label>Reminder lead (min)</label><input id="slead" value="1440" /></div>
+        <div class="field"><label>Reminder channel</label>
+          <select id="schan"><option value="EMAIL">EMAIL</option><option value="SMS">SMS</option><option value="MOCK">MOCK</option></select></div>
       </div><button class="primary" id="sbtn">Create appointment</button></div>`);
     if (defaultPatient) sched.querySelector('#spid').value = String(defaultPatient);
     sched.querySelector('#sbtn').onclick = async () => {
@@ -859,7 +898,7 @@ function renderAppointments() {
             durationMinutes: Number(sched.querySelector('#sdur').value),
             appointmentType: sched.querySelector('#stype').value,
             reminderLeadMinutes: Number(sched.querySelector('#slead').value),
-            reminderChannel: 'EMAIL',
+            reminderChannel: sched.querySelector('#schan').value,
           },
         });
         state.notice = 'Appointment created.';
@@ -891,6 +930,7 @@ function renderFinance() {
   if (state.financeSummary) {
     const s = state.financeSummary.summary;
     const pat = state.financeSummary.patient;
+    const rem = Number(s.remaining_budget);
     wrap.appendChild(el(`<div class="panel"><h3>${esc(pat.full_name)} (${esc(pat.patient_code)})</h3>
       <div class="row">
         <span>Budget ${money(s.approved_budget)}</span>
@@ -899,9 +939,11 @@ function renderFinance() {
         <span>Invoiced ${money(s.total_invoiced)}</span>
         <span>Paid ${money(s.total_paid)}</span>
         <span><strong>Outstanding ${money(s.outstanding_balance)}</strong></span>
+        <span>Remaining budget ${money(s.remaining_budget)}</span>
       </div>
-      <table style="margin-top:0.75rem"><thead><tr><th>Case</th><th>Est</th><th>Act</th><th>Var</th><th>Invoiced</th><th>Paid</th></tr></thead>
-      <tbody>${(state.financeSummary.caseFinance || []).map((c) => `<tr><td>${esc(c.case_code)}</td><td>${money(c.estimated)}</td><td>${money(c.actual)}</td><td>${money(c.variance)}</td><td>${money(c.invoiced)}</td><td>${money(c.paid)}</td></tr>`).join('')}</tbody></table>
+      ${Number.isFinite(rem) && rem < 0 ? `<div class="banner lock-held" style="margin-top:0.75rem">Budget overrun: remaining budget is ${money(rem)}.</div>` : ''}
+      <table style="margin-top:0.75rem"><thead><tr><th>Case</th><th>Est</th><th>Act</th><th>Var</th><th>Invoiced</th><th>Paid</th><th>Out</th></tr></thead>
+      <tbody>${(state.financeSummary.caseFinance || []).map((c) => `<tr><td>${esc(c.case_code)}</td><td>${money(c.estimated)}</td><td>${money(c.actual)}</td><td>${money(c.variance)}</td><td>${money(c.invoiced)}</td><td>${money(c.paid)}</td><td>${money(c.outstanding)}</td></tr>`).join('')}</tbody></table>
     </div>`));
   }
 
