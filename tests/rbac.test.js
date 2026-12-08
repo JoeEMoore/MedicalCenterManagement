@@ -1,216 +1,113 @@
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import request from 'supertest';
-import { app, pool, resetAndSeed, loginAs, acquireLock } from './helpers.js';
+import { app, pool, resetAndSeed, loginAs, patientIdByCode, caseIdByCode } from './helpers.js';
 
-describe('RBAC Boundaries Across All 6 Roles & Immutable Audit Log', () => {
-  let receptionist;
-  let drBrown;
-  let drWilson;
-  let drGarcia;
-  let finance;
-  let sysadmin;
-  let johnSmithId;
-  let denCase;
-  let podCase;
-
+describe('RBAC & audit log immutability', () => {
   before(async () => {
     await resetAndSeed();
-    receptionist = await loginAs('receptionist');
-    drBrown = await loginAs('dr.brown');
-    drWilson = await loginAs('dr.wilson');
-    drGarcia = await loginAs('dr.garcia');
-    finance = await loginAs('finance');
-    sysadmin = await loginAs('sysadmin');
-
-    const patRes = await request(app)
-      .get('/api/patients?q=PAT-0001')
-      .set(sysadmin.authHeader);
-    johnSmithId = patRes.body.patients[0].patient_id;
-
-    const detail = await request(app)
-      .get(`/api/patients/${johnSmithId}`)
-      .set(sysadmin.authHeader);
-    denCase = detail.body.cases.find((c) => c.case_code === 'DEN-001');
-    podCase = detail.body.cases.find((c) => c.case_code === 'POD-001');
   });
 
   after(async () => {
     await pool.end();
   });
 
-  it('denies ADMIN_RECEPTIONIST access to clinical records, invoices, audits, and system audit logs', async () => {
-    const r1 = await request(app)
-      .get(`/api/cases/${denCase.case_id}`)
-      .set(receptionist.authHeader);
-    assert.equal(r1.status, 200);
-    assert.equal(r1.body.clinicalCase.clinical_access, 'METADATA_ONLY');
-    assert.equal(r1.body.clinicalRecords.length, 0);
-    assert.equal(r1.body.attachments.length, 0);
+  it('denies receptionist access to specialist payments and clinical records', async () => {
+    const { authHeader } = await loginAs('receptionist');
+    const pay = await request(app).get('/api/finance/specialist-payments').set(authHeader);
+    assert.equal(pay.status, 403);
 
-    const r2 = await request(app)
-      .post('/api/finance/invoices')
-      .set(receptionist.authHeader)
-      .send({ patientId: johnSmithId, totalAmount: 50 });
-    assert.equal(r2.status, 403);
-
-    const r3 = await request(app)
-      .get('/api/admin/audit-logs')
-      .set(receptionist.authHeader);
-    assert.equal(r3.status, 403);
-
-    const r4 = await request(app)
-      .post('/api/cases')
-      .set(receptionist.authHeader)
-      .send({ patientId: johnSmithId, primaryDiagnosis: 'Unauthorized' });
-    assert.equal(r4.status, 403);
+    const caseId = await caseIdByCode('DEN-001');
+    const clinical = await request(app).get(`/api/cases/${caseId}/records`).set(authHeader);
+    assert.equal(clinical.status, 403);
   });
 
-  it('denies FINANCE_ACCOUNTANT from acquiring patient locks, modifying demographics, or scheduling appointments', async () => {
-    const rLock = await request(app)
-      .post(`/api/patients/${johnSmithId}/lock/acquire`)
-      .set(finance.authHeader)
+  it('denies finance from acquiring patient locks or scheduling', async () => {
+    const { authHeader } = await loginAs('finance');
+    const patientId = await patientIdByCode('PAT-0001');
+    const lock = await request(app)
+      .post(`/api/patients/${patientId}/lock/acquire`)
+      .set(authHeader)
       .send({});
-    assert.equal(rLock.status, 403);
+    assert.equal(lock.status, 403);
 
-    const rCase = await request(app)
-      .get(`/api/cases/${denCase.case_id}`)
-      .set(finance.authHeader);
-    assert.equal(rCase.status, 200);
-    assert.equal(rCase.body.clinicalCase.clinical_access, 'METADATA_ONLY');
-    assert.equal(rCase.body.clinicalRecords.length, 0);
-
-    const rAppt = await request(app)
+    const appt = await request(app)
       .post('/api/appointments')
-      .set(finance.authHeader)
+      .set(authHeader)
       .send({
-        patientId: johnSmithId,
-        specialtyId: 1,
-        specialistId: drBrown.user.specialistId,
-        scheduledStart: '2026-12-20T10:00:00Z',
+        patientId,
+        specialistId: 1,
+        scheduledStart: new Date().toISOString(),
         durationMinutes: 30,
-        appointmentType: 'Consultation',
+        appointmentType: 'Test',
       });
-    assert.equal(rAppt.status, 403);
-
-    // Finance can only read financial-scoped audit logs
-    const rLogs = await request(app)
-      .get('/api/admin/audit-logs')
-      .set(finance.authHeader);
-    assert.equal(rLogs.status, 200);
+    assert.equal(appt.status, 403);
   });
 
-  it('enforces cross-specialty isolation between DENTIST and PODIATRIST', async () => {
-    // Dr. Brown (Dentist) views Podiatry case -> METADATA_ONLY
-    const podViewByDentist = await request(app)
-      .get(`/api/cases/${podCase.case_id}`)
-      .set(drBrown.authHeader);
-    assert.equal(podViewByDentist.status, 200);
-    assert.equal(podViewByDentist.body.clinicalCase.clinical_access, 'METADATA_ONLY');
-    assert.equal(podViewByDentist.body.clinicalRecords.length, 0);
+  it('enforces cross-specialty clinical isolation', async () => {
+    const brown = await loginAs('dr.brown');
+    const wilson = await loginAs('dr.wilson');
+    const denId = await caseIdByCode('DEN-001');
+    const podId = await caseIdByCode('POD-001');
 
-    // Dr. Brown attempts to add a clinical record to POD-001 while holding lock -> 403
-    const lock = await acquireLock(drBrown.token, johnSmithId);
-    const writePod = await request(app)
-      .post(`/api/cases/${podCase.case_id}/records`)
-      .set(drBrown.authHeader)
-      .set('X-Lock-Token', lock.lock_token)
-      .send({
-        clinicalObservations: 'Cross-specialty intrusion test',
-        podiatryDetails: { affectedArea: 'LEFT_FOOT', treatmentType: 'Test' },
-      });
-    assert.equal(writePod.status, 403);
+    const ok = await request(app).get(`/api/cases/${denId}/records`).set(brown.authHeader);
+    assert.equal(ok.status, 200);
+    assert.ok(ok.body.records[0].specialty_data);
 
-    // Dr. Wilson (Podiatrist) attempts to download Dentistry attachment -> 403
-    const denAttachments = await request(app)
-      .get(`/api/cases/${denCase.case_id}`)
-      .set(drBrown.authHeader);
-    const attId = denAttachments.body.attachments[0].attachment_id;
+    const denied = await request(app).get(`/api/cases/${podId}/records`).set(brown.authHeader);
+    assert.equal(denied.status, 403);
 
-    const dlForbidden = await request(app)
-      .get(`/api/cases/attachments/${attId}/download`)
-      .set(drWilson.authHeader);
-    assert.equal(dlForbidden.status, 403);
-
-    const dlAllowed = await request(app)
-      .get(`/api/cases/attachments/${attId}/download`)
-      .set(drBrown.authHeader);
-    assert.equal(dlAllowed.status, 200);
-
-    await request(app)
-      .post(`/api/patients/${johnSmithId}/lock/release`)
-      .set(drBrown.authHeader)
-      .send({ lockToken: lock.lock_token });
+    const podOk = await request(app).get(`/api/cases/${podId}/records`).set(wilson.authHeader);
+    assert.equal(podOk.status, 200);
   });
 
-  it('validates OTHER_SPECIALIST dynamic JSON schema and rejects invalid payloads', async () => {
-    const lock = await acquireLock(drGarcia.token, johnSmithId);
-    const created = await request(app)
-      .post('/api/cases')
-      .set(drGarcia.authHeader)
-      .set('X-Lock-Token', lock.lock_token)
-      .send({ patientId: johnSmithId, primaryDiagnosis: 'Dermatitis check' });
-    assert.equal(created.status, 201);
-
-    // Missing required lesionLocation / out-of-range severityScore=99
-    const invalidRec = await request(app)
-      .post(`/api/cases/${created.body.clinicalCase.case_id}/records`)
-      .set(drGarcia.authHeader)
-      .set('X-Lock-Token', lock.lock_token)
-      .send({
-        clinicalObservations: 'Rash observed',
-        specialtyData: { severityScore: 99 },
-      });
-    assert.equal(invalidRec.status, 400);
-
-    await request(app)
-      .post(`/api/patients/${johnSmithId}/lock/release`)
-      .set(drGarcia.authHeader)
-      .send({ lockToken: lock.lock_token });
+  it('redacts specialty_data on patient profile for other specialty', async () => {
+    const { authHeader } = await loginAs('dr.brown');
+    const patientId = await patientIdByCode('PAT-0001');
+    const res = await request(app).get(`/api/patients/${patientId}`).set(authHeader);
+    assert.equal(res.status, 200);
+    const dental = res.body.clinicalRecords.find((r) => r.specialty_code === 'DENTISTRY');
+    const pod = res.body.clinicalRecords.find((r) => r.specialty_code === 'PODIATRY');
+    assert.equal(dental.clinical_redacted, false);
+    assert.ok(dental.specialty_data);
+    assert.equal(pod.clinical_redacted, true);
+    assert.equal(pod.specialty_data, null);
   });
 
-  it('logs ACCESS_DENIED events and enforces PostgreSQL append-only audit_logs immutability', async () => {
-    const logsRes = await request(app)
-      .get('/api/admin/audit-logs?action=ACCESS_DENIED')
-      .set(sysadmin.authHeader);
-    assert.equal(logsRes.status, 200);
-    assert.ok(logsRes.body.auditLogs.length >= 2, 'ACCESS_DENIED denials should be persisted');
+  it('logs ACCESS_DENIED and blocks audit_logs mutation', async () => {
+    const { authHeader } = await loginAs('receptionist');
+    await request(app).get('/api/finance/specialist-payments').set(authHeader);
 
-    const logId = logsRes.body.auditLogs[0].audit_log_id;
+    const { rows } = await pool.query(
+      `SELECT * FROM audit_logs WHERE action = 'ACCESS_DENIED' ORDER BY occurred_at DESC LIMIT 1`
+    );
+    assert.ok(rows.length === 1);
+
     await assert.rejects(
-      () => pool.query('UPDATE audit_logs SET reason = $1 WHERE audit_log_id = $2', ['tamper', logId]),
+      () => pool.query(`UPDATE audit_logs SET reason = 'hack' WHERE audit_log_id = $1`, [rows[0].audit_log_id]),
       /append-only/i
     );
     await assert.rejects(
-      () => pool.query('DELETE FROM audit_logs WHERE audit_log_id = $1', [logId]),
+      () => pool.query(`DELETE FROM audit_logs WHERE audit_log_id = $1`, [rows[0].audit_log_id]),
       /append-only/i
     );
   });
 
-  it('immediately invalidates existing JWT when SYSTEM_ADMIN deactivates a user', async () => {
-    const tempUser = await request(app)
-      .post('/api/admin/users')
-      .set(sysadmin.authHeader)
-      .send({
-        username: 'temp.clerk',
-        email: 'temp.clerk@mcms.demo',
-        fullName: 'Temp Clerk',
-        password: 'TempPassword123!',
-        roleCode: 'ADMIN_RECEPTIONIST',
-      });
-    assert.equal(tempUser.status, 201);
-
-    const tempSession = await loginAs('temp.clerk', 'TempPassword123!');
-    const okRes = await request(app).get('/api/auth/me').set(tempSession.authHeader);
-    assert.equal(okRes.status, 200);
-
-    const deactRes = await request(app)
-      .patch(`/api/admin/users/${tempUser.body.user.user_id}`)
-      .set(sysadmin.authHeader)
+  it('rejects inactive user login after deactivation', async () => {
+    const admin = await loginAs('sysadmin');
+    const { rows } = await pool.query(`SELECT user_id FROM users WHERE username = 'dr.wilson'`);
+    const deactivate = await request(app)
+      .patch(`/api/admin/users/${rows[0].user_id}/active`)
+      .set(admin.authHeader)
       .send({ isActive: false });
-    assert.equal(deactRes.status, 200);
+    assert.equal(deactivate.status, 200);
 
-    const rejectedRes = await request(app).get('/api/auth/me').set(tempSession.authHeader);
-    assert.equal(rejectedRes.status, 401);
+    const login = await request(app)
+      .post('/api/auth/login')
+      .send({ username: 'dr.wilson', password: 'DemoPass123!' });
+    assert.equal(login.status, 401);
+
+    // reactivate for other suites if shared DB — this suite owns the process
+    await pool.query(`UPDATE users SET is_active = TRUE WHERE user_id = $1`, [rows[0].user_id]);
   });
 });

@@ -1,30 +1,14 @@
-export class AppError extends Error {
-  constructor(statusCode, code, message, details = null) {
-    super(message);
-    this.name = 'AppError';
-    this.statusCode = statusCode;
-    this.code = code;
-    this.details = details;
-  }
+export function httpError(status, code, message, details = undefined) {
+  const err = new Error(message);
+  err.status = status;
+  err.code = code;
+  err.details = details;
+  return err;
 }
 
-export const badRequest = (message, details = null, code = 'VALIDATION_ERROR') =>
-  new AppError(400, code, message, details);
-
-export const unauthorized = (message = 'Authentication required', code = 'UNAUTHORIZED') =>
-  new AppError(401, code, message);
-
-export const forbidden = (message = 'You do not have permission to perform this action', code = 'FORBIDDEN') =>
-  new AppError(403, code, message);
-
-export const notFound = (message = 'Resource not found', code = 'NOT_FOUND') =>
-  new AppError(404, code, message);
-
-export const conflict = (message, details = null, code = 'CONFLICT') =>
-  new AppError(409, code, message, details);
-
-export const unprocessable = (message, details = null, code = 'UNPROCESSABLE_ENTITY') =>
-  new AppError(422, code, message, details);
-
-export const lockedError = (message, details = null, code = 'RECORD_LOCKED') =>
-  new AppError(423, code, message, details);
+export const badRequest = (message, details) => httpError(400, 'BAD_REQUEST', message, details);
+export const unauthorized = (message = 'Unauthorized') => httpError(401, 'UNAUTHORIZED', message);
+export const forbidden = (message = 'Forbidden') => httpError(403, 'FORBIDDEN', message);
+export const notFound = (message) => httpError(404, 'NOT_FOUND', message);
+export const conflict = (message) => httpError(409, 'CONFLICT', message);
+export const lockedError = (message, details) => httpError(423, 'LOCKED', message, details);

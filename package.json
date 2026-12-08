@@ -1,7 +1,7 @@
 {
   "name": "medical-center-management-system",
-  "version": "1.0.0",
-  "description": "Multi-specialty Medical Center Management System with PostgreSQL, RBAC, lease-based record locking, budgeting, auditing, and specialist remuneration.",
+  "version": "2.0.0",
+  "description": "Simplified university DB-course Medical Center Management System (Node.js + PostgreSQL).",
   "type": "module",
   "private": true,
   "scripts": {
@@ -11,22 +11,14 @@
     "db:reset": "node src/db/reset.js",
     "dev": "node --watch src/server.js",
     "start": "node src/server.js",
-    "build:client": "npm --prefix client install && npm --prefix client run build",
-    "build": "npm run build:client",
-    "test": "NODE_ENV=test node --test --test-concurrency=1 tests/*.test.js",
-    "test:db": "NODE_ENV=test node --test --test-concurrency=1 tests/*.test.js"
+    "test": "NODE_ENV=test node --test --test-concurrency=1 tests/*.test.js"
   },
   "dependencies": {
-    "ajv": "^8.17.1",
     "bcryptjs": "^2.4.3",
-    "cors": "^2.8.5",
     "dotenv": "^16.4.7",
     "express": "^4.22.3",
-    "helmet": "^8.0.0",
     "jsonwebtoken": "^9.0.2",
-    "multer": "^1.4.5-lts.1",
-    "pg": "^8.13.1",
-    "zod": "^3.23.8"
+    "pg": "^8.13.1"
   },
   "devDependencies": {
     "supertest": "^7.0.0"
