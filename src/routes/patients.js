@@ -199,6 +199,26 @@ router.post('/:patientId/lock/request', requireRoles('ADMIN_RECEPTIONIST', 'DENT
   } catch (err) { next(err); }
 });
 
+router.get('/:patientId/attachments/:attachmentId', async (req, res, next) => {
+  try {
+    const patientId = Number(req.params.patientId);
+    const attachmentId = Number(req.params.attachmentId);
+    const { rows } = await pool.query(
+      `SELECT * FROM attachments WHERE attachment_id = $1 AND patient_id = $2`,
+      [attachmentId, patientId]
+    );
+    if (rows.length === 0) throw notFound('Attachment not found');
+    const att = rows[0];
+    const filePath = path.join(config.uploadDir, att.storage_key);
+    try {
+      await fs.access(filePath);
+    } catch {
+      throw notFound('Attachment file missing on disk');
+    }
+    res.download(filePath, att.file_name);
+  } catch (err) { next(err); }
+});
+
 router.post('/:patientId/attachments', requireRoles('DENTIST', 'PODIATRIST', 'OTHER_SPECIALIST', 'SYSTEM_ADMIN'), async (req, res, next) => {
   try {
     const patientId = Number(req.params.patientId);

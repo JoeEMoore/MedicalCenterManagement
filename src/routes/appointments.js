@@ -52,6 +52,9 @@ router.post('/', requireRoles('ADMIN_RECEPTIONIST', 'SYSTEM_ADMIN'), async (req,
       throw badRequest('patientId, specialistId, scheduledStart, durationMinutes, appointmentType required');
     }
 
+    const patient = await pool.query('SELECT patient_id FROM patients WHERE patient_id = $1', [patientId]);
+    if (patient.rows.length === 0) throw badRequest('Patient not found');
+
     const spec = await pool.query(
       `SELECT sp.specialist_id, sp.specialty_id FROM specialists sp WHERE sp.specialist_id = $1`,
       [specialistId]
@@ -146,6 +149,7 @@ router.post('/reminders/dispatch', requireRoles('ADMIN_RECEPTIONIST', 'SYSTEM_AD
       `UPDATE appointments
        SET reminder_status = 'SENT', reminder_sent_at = now()
        WHERE reminder_status = 'SCHEDULED'
+         AND status NOT IN ('CANCELLED', 'COMPLETED')
        RETURNING appointment_id, appointment_code, reminder_channel, reminder_lead_minutes, reminder_status, reminder_sent_at`
     );
     res.json({

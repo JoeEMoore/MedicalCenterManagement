@@ -121,3 +121,26 @@ pre.json {
   font-size: 0.8rem;
   border-radius: 4px;
 }
+.help {
+  color: var(--muted);
+  font-size: 0.9rem;
+  margin: 0 0 0.75rem;
+}
+.panel.nested {
+  margin-top: 0.85rem;
+  background: #fbfcfd;
+}
+.muted-panel {
+  border-style: dashed;
+}
+table.kv {
+  width: auto;
+  margin-top: 0.35rem;
+}
+table.kv th {
+  text-transform: none;
+  letter-spacing: 0;
+  padding-right: 1rem;
+  white-space: nowrap;
+}
+

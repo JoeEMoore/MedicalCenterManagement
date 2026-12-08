@@ -2,9 +2,27 @@ const TOKEN_KEY = 'mcms_token';
 const LOCK_KEY = 'mcms_locks';
 
 const state = {
-  user: null, page: 'patients', patients: [], patientDetail: null,
-  appointments: [], specialists: [], payments: [], auditLogs: [],
-  report: null, specialties: [], error: null, notice: null,
+  user: null,
+  page: 'patients',
+  patients: [],
+  patientDetail: null,
+  appointments: [],
+  specialists: [],
+  payments: [],
+  auditLogs: [],
+  report: null,
+  specialties: [],
+  allCases: [],
+  settings: [],
+  error: null,
+  notice: null,
+  searchQ: '',
+  showRegister: false,
+  reportFrom: '2026-01-01',
+  reportTo: '2026-12-31',
+  financePatientId: null,
+  financeSummary: null,
+  lockPollId: null,
 };
 
 function getToken() { return localStorage.getItem(TOKEN_KEY); }
@@ -16,14 +34,90 @@ function setLockToken(patientId, token) {
   localStorage.setItem(LOCK_KEY, JSON.stringify(locks));
 }
 function money(n) { return `€${Number(n || 0).toFixed(2)}`; }
-function el(html) { const t = document.createElement('template'); t.innerHTML = html.trim(); return t.content.firstElementChild; }
+function el(html) {
+  const t = document.createElement('template');
+  t.innerHTML = html.trim();
+  // Prefer a single root. If markup accidentally has siblings (historical BUG-00),
+  // wrap them so querySelector('#…') still finds controls outside the first node.
+  if (t.content.childElementCount <= 1) return t.content.firstElementChild;
+  const wrap = document.createElement('div');
+  wrap.appendChild(t.content);
+  return wrap;
+}
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+function canLockRole(role) {
+  return ['ADMIN_RECEPTIONIST', 'DENTIST', 'PODIATRIST', 'OTHER_SPECIALIST', 'SYSTEM_ADMIN'].includes(role);
+}
+function canEditPatient(role) {
+  return ['ADMIN_RECEPTIONIST', 'SYSTEM_ADMIN', 'DENTIST', 'PODIATRIST'].includes(role);
+}
+function stopLockPoll() {
+  if (state.lockPollId) { clearInterval(state.lockPollId); state.lockPollId = null; }
+}
+function lockStillValid(lock) {
+  if (!lock?.isLocked) return false;
+  if (!lock.expiresAt) return true;
+  return new Date(lock.expiresAt).getTime() > Date.now();
+}
+
+function showFormError(msg) {
+  state.error = msg;
+  const main = document.getElementById('main');
+  if (!main) { render(); return; }
+  main.querySelectorAll('.banner.error').forEach((n) => n.remove());
+  main.prepend(el(`<div class="banner error">${esc(msg)}</div>`));
+}
+
+function startLockPoll(patientId) {
+  stopLockPoll();
+  state.lockPollId = setInterval(async () => {
+    if (state.page !== 'patient' || !state.patientDetail || state.patientDetail.patient.patient_id !== patientId) {
+      stopLockPoll();
+      return;
+    }
+    try {
+      const detail = await api(`/patients/${patientId}`);
+      const prev = state.patientDetail.lock?.waitingRequests?.length || 0;
+      const next = detail.lock?.waitingRequests?.length || 0;
+      const wasHolding = state.patientDetail.lock?.isLocked
+        && state.patientDetail.lock?.lockedByUserId === state.user.userId
+        && lockStillValid(state.patientDetail.lock);
+      const nowHolding = detail.lock?.isLocked
+        && detail.lock?.lockedByUserId === state.user.userId
+        && lockStillValid(detail.lock);
+      state.patientDetail = detail;
+      if (wasHolding && !nowHolding) {
+        state.notice = 'Your edit lock expired or was released. Re-acquire to keep editing (draft fields were not auto-saved).';
+        stopLockPoll();
+        render();
+        return;
+      }
+      if (next > prev) {
+        state.notice = `Access requested by ${detail.lock.waitingRequests.map((r) => r.requester_name).join(', ')}. Consider releasing when finished.`;
+      }
+      render();
+    } catch { /* ignore transient poll errors */ }
+  }, 5000);
+}
 
 async function api(path, options = {}) {
-  const headers = { 'Content-Type': 'application/json', ...(options.headers || {}) };
+  const headers = { ...(options.headers || {}) };
+  if (!(options.body instanceof FormData) && options.body !== undefined) {
+    headers['Content-Type'] = 'application/json';
+  }
   const token = getToken();
   if (token) headers.Authorization = `Bearer ${token}`;
   if (options.lockToken) headers['X-Lock-Token'] = options.lockToken;
-  const res = await fetch(`/api${path}`, { ...options, headers, body: options.body ? JSON.stringify(options.body) : undefined });
+  const res = await fetch(`/api${path}`, {
+    ...options,
+    headers,
+    body: options.body === undefined
+      ? undefined
+      : (options.body instanceof FormData ? options.body : JSON.stringify(options.body)),
+  });
+  if (options.raw) return res;
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     const err = new Error(data?.error?.message || `Request failed (${res.status})`);
@@ -47,29 +141,46 @@ async function refreshPage() {
   state.error = null;
   try {
     if (state.page === 'patients' && !state.patientDetail) {
-      state.patients = (await api('/patients')).patients;
+      const q = state.searchQ ? `?q=${encodeURIComponent(state.searchQ)}` : '';
+      state.patients = (await api(`/patients${q}`)).patients;
     } else if (state.page === 'patient' && state.patientDetail) {
       state.patientDetail = await api(`/patients/${state.patientDetail.patient.patient_id}`);
     } else if (state.page === 'appointments') {
-      const [a, s] = await Promise.all([api('/appointments'), api('/appointments/directory/specialists')]);
-      state.appointments = a.appointments; state.specialists = s.specialists;
+      const [a, s, p] = await Promise.all([
+        api('/appointments'),
+        api('/appointments/directory/specialists'),
+        api('/patients'),
+      ]);
+      state.appointments = a.appointments;
+      state.specialists = s.specialists;
+      state.patients = p.patients;
     } else if (state.page === 'finance') {
       const pats = await api('/patients');
       state.patients = pats.patients;
+      if (!state.financePatientId) {
+        const john = pats.patients.find((p) => p.patient_code === 'PAT-0001');
+        state.financePatientId = john?.patient_id || pats.patients[0]?.patient_id || null;
+      }
+      if (state.financePatientId) {
+        state.financeSummary = await api(`/finance/patients/${state.financePatientId}/summary`);
+      }
       state.payments = (await api('/finance/specialist-payments').catch(() => ({ payments: [] }))).payments || [];
-      const john = pats.patients.find((p) => p.patient_code === 'PAT-0001');
-      if (john) state.johnFinance = await api(`/finance/patients/${john.patient_id}/summary`);
+      state.allCases = (await api('/cases').catch(() => ({ cases: [] }))).cases || [];
     } else if (state.page === 'reports') {
-      state.report = await api('/finance/reports?from=2026-01-01&to=2026-12-31');
+      state.report = await api(`/finance/reports?from=${encodeURIComponent(state.reportFrom)}&to=${encodeURIComponent(state.reportTo)}`);
     } else if (state.page === 'audit') {
       state.auditLogs = (await api('/admin/audit-logs?limit=50')).auditLogs;
       state.specialties = (await api('/admin/specialties')).specialties;
+      if (state.user.role === 'SYSTEM_ADMIN') {
+        state.settings = (await api('/admin/settings').catch(() => ({ settings: [] }))).settings || [];
+      }
     }
   } catch (err) { state.error = err.message; }
   render();
 }
 
 function renderLogin() {
+  stopLockPoll();
   const root = document.getElementById('app'); root.innerHTML = '';
   const box = el(`<div class="login-wrap">
     <h1>Medical Center Management</h1>
@@ -80,7 +191,7 @@ function renderLogin() {
     <div class="demo-grid" id="demos"></div>
     <p class="muted" id="loginErr"></p></div>`);
   root.appendChild(box);
-  [['receptionist','Reception'],['dr.brown','Dentist'],['dr.wilson','Podiatrist'],['finance','Finance'],['sysadmin','SysAdmin']]
+  [['receptionist', 'Reception'], ['dr.brown', 'Dentist'], ['dr.wilson', 'Podiatrist'], ['finance', 'Finance'], ['sysadmin', 'SysAdmin']]
     .forEach(([u, label]) => {
       const b = el(`<button type="button">${label}<br><span class="muted">${u}</span></button>`);
       b.onclick = () => login(u).catch((e) => { box.querySelector('#loginErr').textContent = e.message; });
@@ -93,7 +204,12 @@ function renderLogin() {
 function navButton(id, label) {
   const b = el(`<button type="button">${label}</button>`);
   if (state.page === id || (id === 'patients' && state.page === 'patient')) b.classList.add('active');
-  b.onclick = async () => { state.page = id; state.patientDetail = null; await refreshPage(); };
+  b.onclick = async () => {
+    stopLockPoll();
+    state.page = id;
+    state.patientDetail = null;
+    await refreshPage();
+  };
   return b;
 }
 
@@ -102,7 +218,7 @@ function renderShell(content) {
   const shell = el(`<div class="shell"><aside class="sidebar"></aside><main class="main" id="main"></main></div>`);
   const side = shell.querySelector('.sidebar');
   side.appendChild(el(`<h2>MCMS</h2>`));
-  side.appendChild(el(`<div class="user">${state.user.fullName}<br>${state.user.role}</div>`));
+  side.appendChild(el(`<div class="user">${esc(state.user.fullName)}<br>${esc(state.user.role)}</div>`));
   const nav = el(`<nav></nav>`);
   nav.appendChild(navButton('patients', 'Patients'));
   if (state.user.role !== 'FINANCE_ACCOUNTANT') nav.appendChild(navButton('appointments', 'Appointments'));
@@ -113,57 +229,115 @@ function renderShell(content) {
   if (['SYSTEM_ADMIN', 'FINANCE_ACCOUNTANT'].includes(state.user.role)) nav.appendChild(navButton('audit', 'Admin / Audit'));
   side.appendChild(nav);
   const logout = el(`<button type="button" style="margin-top:1.5rem">Sign out</button>`);
-  logout.onclick = async () => { try { await api('/auth/logout', { method: 'POST' }); } catch {} setToken(null); state.user = null; render(); };
+  logout.onclick = async () => {
+    stopLockPoll();
+    try { await api('/auth/logout', { method: 'POST' }); } catch {}
+    setToken(null); state.user = null; render();
+  };
   side.appendChild(logout);
   shell.querySelector('#main').appendChild(content);
-  if (state.error) shell.querySelector('#main').prepend(el(`<div class="banner error">${state.error}</div>`));
-  if (state.notice) { shell.querySelector('#main').prepend(el(`<div class="banner lock-free">${state.notice}</div>`)); state.notice = null; }
+  if (state.error) shell.querySelector('#main').prepend(el(`<div class="banner error">${esc(state.error)}</div>`));
+  if (state.notice) {
+    shell.querySelector('#main').prepend(el(`<div class="banner lock-free">${esc(state.notice)}</div>`));
+    state.notice = null;
+  }
   root.appendChild(shell);
 }
 
 async function openPatient(id) {
   state.page = 'patient';
   state.patientDetail = await api(`/patients/${id}`);
+  const lock = state.patientDetail.lock;
+  if (lock?.isLocked && lock.lockedByUserId === state.user.userId) startLockPoll(id);
+  else stopLockPoll();
   render();
 }
 
+async function acquireThenEdit(patientId) {
+  try {
+    const res = await api(`/patients/${patientId}/lock/acquire`, { method: 'POST', body: {} });
+    setLockToken(patientId, res.lock.lockToken);
+    state.notice = 'Lock acquired — edit form is open below. Release when finished.';
+    await openPatient(patientId);
+    const form = document.getElementById('editPatientPanel');
+    if (form) form.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  } catch (e) {
+    state.error = e.message;
+    render();
+  }
+}
+
 function renderPatients() {
+  stopLockPoll();
   const panel = el(`<div class="panel"><h3>Patients</h3>
+    <p class="help">Open a patient to view details. To change demographics/clinical data: <strong>Open → Acquire lock then Edit</strong>.</p>
     <div class="row" style="margin-bottom:0.75rem">
-      <input id="q" placeholder="Search code / name / email" style="max-width:280px" />
+      <input id="q" placeholder="Search code / name / email" style="max-width:280px" value="${esc(state.searchQ)}" />
       <button id="search">Search</button>
+      <button type="button" id="toggleReg">${state.showRegister ? 'Hide register form' : 'Register new patient'}</button>
     </div>
     <div id="createBox"></div>
-    <table><thead><tr><th>Code</th><th>Name</th><th>DOB</th><th>Contact</th></tr></thead><tbody id="tbody"></tbody></table></div>`);
+    <table><thead><tr><th>Code</th><th>Name</th><th>DOB</th><th>Contact</th><th>Actions</th></tr></thead>
+    <tbody id="tbody"></tbody></table></div>`);
+
   state.patients.forEach((p) => {
-    const tr = el(`<tr><td><a href="#">${p.patient_code}</a></td><td>${p.full_name}</td><td>${String(p.date_of_birth).slice(0,10)}</td><td>${p.phone||''} ${p.email||''}</td></tr>`);
-    tr.querySelector('a').onclick = (e) => { e.preventDefault(); openPatient(p.patient_id); };
+    const contact = [p.phone, p.email].filter(Boolean).join(' · ') || '—';
+    const tr = el(`<tr>
+      <td><a href="#">${esc(p.patient_code)}</a></td>
+      <td>${esc(p.full_name)}</td>
+      <td>${esc(String(p.date_of_birth).slice(0, 10))}</td>
+      <td>${esc(contact)}</td>
+      <td class="row"></td></tr>`);
+    tr.querySelector('a').onclick = (e) => { e.preventDefault(); openPatient(p.patient_id).catch((err) => { state.error = err.message; render(); }); };
+    const openBtn = el(`<button type="button">Open</button>`);
+    openBtn.onclick = () => openPatient(p.patient_id).catch((err) => { state.error = err.message; render(); });
+    tr.querySelector('td:last-child').appendChild(openBtn);
+    if (canLockRole(state.user.role) && canEditPatient(state.user.role)) {
+      const editBtn = el(`<button class="primary" type="button">Edit</button>`);
+      editBtn.onclick = () => acquireThenEdit(p.patient_id);
+      tr.querySelector('td:last-child').appendChild(editBtn);
+    }
     panel.querySelector('#tbody').appendChild(tr);
   });
+
   panel.querySelector('#search').onclick = async () => {
-    state.patients = (await api(`/patients?q=${encodeURIComponent(panel.querySelector('#q').value.trim())}`)).patients; render();
+    state.searchQ = panel.querySelector('#q').value.trim();
+    await refreshPage();
   };
-  if (['ADMIN_RECEPTIONIST', 'SYSTEM_ADMIN'].includes(state.user.role)) {
-    const box = el(`<div class="panel" style="margin-top:0"><h3>Register patient</h3>
+  panel.querySelector('#toggleReg').onclick = () => {
+    state.showRegister = !state.showRegister;
+    state.searchQ = panel.querySelector('#q').value.trim();
+    render();
+  };
+
+  if (state.showRegister && ['ADMIN_RECEPTIONIST', 'SYSTEM_ADMIN'].includes(state.user.role)) {
+    const box = el(`<div class="panel nested"><h3>Register patient</h3>
       <div class="grid-2">
-        <div class="field"><label>Full name</label><input id="cn" /></div>
-        <div class="field"><label>DOB</label><input id="cd" type="date" /></div>
+        <div class="field"><label>Full name *</label><input id="cn" /></div>
+        <div class="field"><label>DOB *</label><input id="cd" type="date" /></div>
         <div class="field"><label>Phone</label><input id="cp" /></div>
         <div class="field"><label>Email</label><input id="ce" /></div>
+        <div class="field"><label>Address</label><input id="ca" /></div>
         <div class="field"><label>Emergency contact</label><input id="cem" /></div>
         <div class="field"><label>Medical notes</label><input id="cm" /></div>
       </div>
-      <button class="primary" id="cbtn">Create</button></div>`);
+      <button class="primary" id="cbtn">Create patient</button></div>`);
     box.querySelector('#cbtn').onclick = async () => {
       try {
         const body = {
-          fullName: box.querySelector('#cn').value, dateOfBirth: box.querySelector('#cd').value,
-          phone: box.querySelector('#cp').value, email: box.querySelector('#ce').value,
-          emergencyContact: box.querySelector('#cem').value, medicalNotes: box.querySelector('#cm').value,
+          fullName: box.querySelector('#cn').value,
+          dateOfBirth: box.querySelector('#cd').value,
+          phone: box.querySelector('#cp').value,
+          email: box.querySelector('#ce').value,
+          address: box.querySelector('#ca').value,
+          emergencyContact: box.querySelector('#cem').value,
+          medicalNotes: box.querySelector('#cm').value,
         };
         const res = await api('/patients', { method: 'POST', body });
-        state.notice = `Created ${res.patient.patient_code}`; await refreshPage();
-      } catch (e) { state.error = e.message; render(); }
+        state.showRegister = false;
+        state.notice = `Created ${res.patient.patient_code} — opened for review. Use “Acquire lock then Edit” to change fields.`;
+        await openPatient(res.patient.patient_id);
+      } catch (e) { showFormError(e.message); }
     };
     panel.querySelector('#createBox').appendChild(box);
   }
@@ -172,86 +346,136 @@ function renderPatients() {
 
 function renderPatientDetail() {
   const d = state.patientDetail; const p = d.patient; const lock = d.lock; const wrap = el(`<div></div>`);
-  if (lock.isLocked) {
-    const mine = lock.lockedByUserId === state.user.userId;
-    wrap.appendChild(el(`<div class="banner ${mine ? 'lock-free' : 'lock-held'}">
-      ${mine
-        ? `You hold the edit lock until ${new Date(lock.expiresAt).toLocaleString()}.`
-        : `In use by <strong>${lock.lockedByName}</strong> until ${new Date(lock.expiresAt).toLocaleString()}.
-           <strong>Read-only viewing is allowed.</strong> Next steps: wait for release/expiry, or request access.`}
-      ${lock.waitingRequests?.length ? `<div class="muted">Waiting requests: ${lock.waitingRequests.map((r) => r.requester_name).join(', ')}</div>` : ''}
+  const holding = lock.isLocked && lock.lockedByUserId === state.user.userId && lockStillValid(lock);
+  const staleOwnLock = lock.isLocked && lock.lockedByUserId === state.user.userId && !lockStillValid(lock);
+  const canLock = canLockRole(state.user.role);
+  const financeOnly = state.user.role === 'FINANCE_ACCOUNTANT';
+
+  if (financeOnly) {
+    wrap.appendChild(el(`<div class="banner lock-free">
+      Finance role: this page is a <strong>read-only financial summary</strong>.
+      To record budgets, invoices, patient payments, approve cases, or calculate specialist pay, use the <strong>Finance</strong> nav page.
+      Clinical edit locks do not apply to finance writes.
+    </div>`));
+  } else if (staleOwnLock) {
+    wrap.appendChild(el(`<div class="banner lock-held">
+      Your edit lock <strong>expired</strong> at ${new Date(lock.expiresAt).toLocaleString()}.
+      Click <strong>Acquire lock then Edit</strong> again before saving. Untyped drafts are not kept across a full page reload.
+    </div>`));
+  } else if (lock.isLocked) {
+    wrap.appendChild(el(`<div class="banner ${holding ? 'lock-free' : 'lock-held'}">
+      ${holding
+        ? `You hold the edit lock until ${new Date(lock.expiresAt).toLocaleString()}. Edit forms below are enabled. Release when finished.`
+        : `In use by <strong>${esc(lock.lockedByName)}</strong> until ${new Date(lock.expiresAt).toLocaleString()}.
+           <strong>Read-only viewing is allowed.</strong> Wait for release/expiry, or request access.`}
+      ${lock.waitingRequests?.length
+        ? `<div class="muted">Waiting requests: ${lock.waitingRequests.map((r) => esc(r.requester_name)).join(', ')}</div>`
+        : ''}
     </div>`));
   } else {
-    wrap.appendChild(el(`<div class="banner lock-free">No active lock — acquire before editing. Policy: read-only is allowed while another user holds the lock.</div>`));
+    wrap.appendChild(el(`<div class="banner lock-free">
+      No active lock. To edit this patient: click <strong>Acquire lock then Edit</strong> (locks the record, then opens the edit form).
+      Policy: others may still view while you hold the lock.
+    </div>`));
   }
 
   const header = el(`<div class="panel"><div class="row" style="justify-content:space-between">
-    <div><h3 style="margin:0">${p.full_name} <span class="muted">${p.patient_code}</span></h3>
-      <div class="muted">DOB ${String(p.date_of_birth).slice(0,10)} · v${p.version} · ${p.phone||'—'} · ${p.email||'—'}</div>
-      <div class="muted">Emergency: ${p.emergency_contact||'—'} · ${p.medical_notes||''}</div></div>
+    <div><h3 style="margin:0">${esc(p.full_name)} <span class="muted">${esc(p.patient_code)}</span></h3>
+      <div class="muted">DOB ${esc(String(p.date_of_birth).slice(0, 10))} · v${p.version} · ${esc(p.phone || '—')} · ${esc(p.email || '—')}</div>
+      <div class="muted">Address: ${esc(p.address || '—')}</div>
+      <div class="muted">Emergency: ${esc(p.emergency_contact || '—')} · ${esc(p.medical_notes || '')}</div></div>
     <div class="row" id="lockActions"></div></div></div>`);
   const actions = header.querySelector('#lockActions');
-  const canLock = ['ADMIN_RECEPTIONIST','DENTIST','PODIATRIST','OTHER_SPECIALIST','SYSTEM_ADMIN'].includes(state.user.role);
-  if (canLock && !lock.isLocked) {
-    const b = el(`<button class="primary" type="button">Acquire edit lock</button>`);
-    b.onclick = async () => {
-      try {
-        const res = await api(`/patients/${p.patient_id}/lock/acquire`, { method:'POST', body:{} });
-        setLockToken(p.patient_id, res.lock.lockToken); state.notice = 'Lock acquired.'; await openPatient(p.patient_id);
-      } catch (e) { state.error = e.message; render(); }
-    };
+
+  if (canLock && (!lock.isLocked || staleOwnLock)) {
+    const b = el(`<button class="primary" type="button">Acquire lock then Edit</button>`);
+    b.onclick = () => acquireThenEdit(p.patient_id);
     actions.appendChild(b);
   }
-  if (canLock && lock.isLocked && lock.lockedByUserId === state.user.userId) {
+  if (canLock && holding) {
     const b = el(`<button type="button">Release lock</button>`);
     b.onclick = async () => {
       try {
         const token = getLocks()[p.patient_id] || lock.lockToken;
-        await api(`/patients/${p.patient_id}/lock/release`, { method:'POST', lockToken: token, body:{ lockToken: token } });
-        setLockToken(p.patient_id, null); state.notice = 'Lock released.'; await openPatient(p.patient_id);
-      } catch (e) { state.error = e.message; render(); }
+        await api(`/patients/${p.patient_id}/lock/release`, { method: 'POST', lockToken: token, body: { lockToken: token } });
+        setLockToken(p.patient_id, null);
+        stopLockPoll();
+        state.notice = 'Lock released.';
+        await openPatient(p.patient_id);
+      } catch (e) { showFormError(e.message); }
     };
     actions.appendChild(b);
   }
-  if (canLock && lock.isLocked && lock.lockedByUserId !== state.user.userId) {
+  if (canLock && lock.isLocked && !holding) {
     const b = el(`<button type="button">Request access</button>`);
     b.onclick = async () => {
       try {
-        const res = await api(`/patients/${p.patient_id}/lock/request`, { method:'POST', body:{ note: 'Please release when free' } });
-        state.notice = res.message; await openPatient(p.patient_id);
-      } catch (e) { state.error = e.message; render(); }
+        const res = await api(`/patients/${p.patient_id}/lock/request`, { method: 'POST', body: { note: 'Please release when free' } });
+        state.notice = `${res.message || 'Access requested.'} The holder is notified on their next refresh (polls every 5s while they hold the lock).`;
+        await openPatient(p.patient_id);
+      } catch (e) { showFormError(e.message); }
     };
     actions.appendChild(b);
   }
+  if (['ADMIN_RECEPTIONIST', 'SYSTEM_ADMIN'].includes(state.user.role)) {
+    const sched = el(`<button type="button">Schedule appointment</button>`);
+    sched.onclick = async () => {
+      state.page = 'appointments';
+      state.patientDetail = null;
+      stopLockPoll();
+      await refreshPage();
+      state.notice = `Pick specialist/time below — patient preselected as ${p.patient_code}.`;
+      state._preselectPatientId = p.patient_id;
+      render();
+    };
+    actions.appendChild(sched);
+  }
   const back = el(`<button type="button">Back</button>`);
-  back.onclick = async () => { state.page = 'patients'; state.patientDetail = null; await refreshPage(); };
+  back.onclick = async () => {
+    stopLockPoll();
+    state.page = 'patients';
+    state.patientDetail = null;
+    await refreshPage();
+  };
   actions.appendChild(back);
   wrap.appendChild(header);
 
-  // Edit demographics when holding lock
-  if (canLock && lock.isLocked && lock.lockedByUserId === state.user.userId && ['ADMIN_RECEPTIONIST','SYSTEM_ADMIN','DENTIST','PODIATRIST'].includes(state.user.role)) {
-    const edit = el(`<div class="panel"><h3>Edit patient (locked)</h3>
+  if (holding && canEditPatient(state.user.role)) {
+    const edit = el(`<div class="panel" id="editPatientPanel"><h3>Edit patient (you hold the lock)</h3>
+      <p class="help">Save writes demographics. Clinical notes and cases are in the sections below.</p>
       <div class="grid-2">
-        <div class="field"><label>Phone</label><input id="eph" value="${p.phone||''}" /></div>
-        <div class="field"><label>Email</label><input id="eem" value="${p.email||''}" /></div>
-        <div class="field"><label>Emergency</label><input id="eec" value="${p.emergency_contact||''}" /></div>
-        <div class="field"><label>Medical notes</label><input id="emn" value="${p.medical_notes||''}" /></div>
-      </div><button class="primary" id="esave">Save</button></div>`);
+        <div class="field"><label>Full name</label><input id="enm" value="${esc(p.full_name || '')}" /></div>
+        <div class="field"><label>Address</label><input id="ead" value="${esc(p.address || '')}" /></div>
+        <div class="field"><label>Phone</label><input id="eph" value="${esc(p.phone || '')}" /></div>
+        <div class="field"><label>Email</label><input id="eem" value="${esc(p.email || '')}" /></div>
+        <div class="field"><label>Emergency</label><input id="eec" value="${esc(p.emergency_contact || '')}" /></div>
+        <div class="field"><label>Medical notes</label><input id="emn" value="${esc(p.medical_notes || '')}" /></div>
+      </div><button class="primary" id="esave">Save patient</button></div>`);
     edit.querySelector('#esave').onclick = async () => {
       try {
         await api(`/patients/${p.patient_id}`, {
           method: 'PUT',
           lockToken: getLocks()[p.patient_id] || lock.lockToken,
           body: {
-            phone: edit.querySelector('#eph').value, email: edit.querySelector('#eem').value,
-            emergencyContact: edit.querySelector('#eec').value, medicalNotes: edit.querySelector('#emn').value,
+            fullName: edit.querySelector('#enm').value,
+            address: edit.querySelector('#ead').value,
+            phone: edit.querySelector('#eph').value,
+            email: edit.querySelector('#eem').value,
+            emergencyContact: edit.querySelector('#eec').value,
+            medicalNotes: edit.querySelector('#emn').value,
             version: p.version,
           },
         });
-        state.notice = 'Patient updated.'; await openPatient(p.patient_id);
-      } catch (e) { state.error = e.message; render(); }
+        state.notice = 'Patient updated.';
+        await openPatient(p.patient_id);
+      } catch (e) { showFormError(e.message); }
     };
     wrap.appendChild(edit);
+  } else if (canLock && !lock.isLocked) {
+    wrap.appendChild(el(`<div class="panel muted-panel">
+      <h3>Edit patient</h3>
+      <p class="help">No edit form yet — click <strong>Acquire lock then Edit</strong> above to unlock editing.</p>
+    </div>`));
   }
 
   const f = d.finance || {};
@@ -266,37 +490,151 @@ function renderPatientDetail() {
       <span>Remaining budget ${money(f.remaining_budget)}</span>
     </div>
     <table style="margin-top:0.75rem"><thead><tr><th>Case</th><th>Est</th><th>Act</th><th>Var</th><th>Invoiced</th><th>Paid</th><th>Out</th></tr></thead>
-    <tbody>${(d.caseFinance||[]).map((c)=>`<tr><td>${c.case_code}</td><td>${money(c.estimated)}</td><td>${money(c.actual)}</td><td>${money(c.variance)}</td><td>${money(c.invoiced)}</td><td>${money(c.paid)}</td><td>${money(c.outstanding)}</td></tr>`).join('')}</tbody></table>
+    <tbody>${(d.caseFinance || []).map((c) => `<tr><td>${esc(c.case_code)}</td><td>${money(c.estimated)}</td><td>${money(c.actual)}</td><td>${money(c.variance)}</td><td>${money(c.invoiced)}</td><td>${money(c.paid)}</td><td>${money(c.outstanding)}</td></tr>`).join('')}</tbody></table>
   </div>`));
 
-  const casesPanel = el(`<div class="panel"><h3>Cases</h3><table>
-    <thead><tr><th>Code</th><th>Dept</th><th>Status</th><th>Fin. approved</th><th>Specialist</th><th>Diagnosis</th></tr></thead><tbody></tbody></table></div>`);
+  const casesPanel = el(`<div class="panel"><h3>Cases</h3>
+    <table><thead><tr><th>Code</th><th>Dept</th><th>Status</th><th>Fin. approved</th><th>Specialist</th><th>Diagnosis</th><th>Actions</th></tr></thead>
+    <tbody></tbody></table>
+    <div id="caseTools"></div></div>`);
   d.cases.forEach((c) => {
-    casesPanel.querySelector('tbody').appendChild(el(`<tr>
-      <td>${c.case_code}</td><td>${c.department_name||c.specialty_name}</td><td>${c.status}</td>
-      <td>${c.finance_approved ? 'Yes' : 'No'}</td><td>${c.specialist_name}</td><td>${c.primary_diagnosis||''}</td></tr>`));
+    const tr = el(`<tr>
+      <td>${esc(c.case_code)}</td><td>${esc(c.department_name || c.specialty_name)}</td><td>${esc(c.status)}</td>
+      <td>${c.finance_approved ? 'Yes' : 'No'}</td><td>${esc(c.specialist_name)}</td><td>${esc(c.primary_diagnosis || '')}</td>
+      <td class="row"></td></tr>`);
+    const actionsCell = tr.querySelector('td:last-child');
+    if (holding && ['DENTIST', 'PODIATRIST', 'SYSTEM_ADMIN'].includes(state.user.role)) {
+      const statusSel = el(`<select>
+        ${['OPEN', 'IN_PROGRESS', 'COMPLETED', 'CLOSED', 'CANCELLED'].map((s) => `<option value="${s}" ${c.status === s ? 'selected' : ''}>${s}</option>`).join('')}
+      </select>`);
+      const apply = el(`<button type="button">Set status</button>`);
+      apply.onclick = async () => {
+        try {
+          await api(`/cases/${c.case_id}/status`, { method: 'PATCH', body: { status: statusSel.value } });
+          state.notice = `${c.case_code} → ${statusSel.value}`;
+          await openPatient(p.patient_id);
+        } catch (e) { showFormError(e.message); }
+      };
+      actionsCell.appendChild(statusSel);
+      actionsCell.appendChild(apply);
+    } else {
+      actionsCell.textContent = '—';
+    }
+    casesPanel.querySelector('tbody').appendChild(tr);
   });
   wrap.appendChild(casesPanel);
 
-  const clin = el(`<div class="panel"><h3>Clinical records (specialty-specific)</h3></div>`);
+  const tools = casesPanel.querySelector('#caseTools');
+  if (holding && ['DENTIST', 'PODIATRIST', 'SYSTEM_ADMIN'].includes(state.user.role)) {
+    const specialtyDefault = state.user.role === 'DENTIST' ? 'DENTISTRY' : state.user.role === 'PODIATRIST' ? 'PODIATRY' : 'DENTISTRY';
+    const createCase = el(`<div class="panel nested"><h3>New case</h3>
+      <div class="grid-2">
+        <div class="field"><label>Specialty</label>
+          <select id="ncspec"><option value="DENTISTRY">DENTISTRY</option><option value="PODIATRY">PODIATRY</option></select></div>
+        <div class="field"><label>Diagnosis</label><input id="ncdiag" /></div>
+      </div>
+      <button class="primary" id="ncbtn">Create case</button></div>`);
+    createCase.querySelector('#ncspec').value = specialtyDefault;
+    createCase.querySelector('#ncbtn').onclick = async () => {
+      try {
+        const res = await api('/cases', {
+          method: 'POST',
+          lockToken: getLocks()[p.patient_id] || lock.lockToken,
+          body: {
+            patientId: p.patient_id,
+            specialtyCode: createCase.querySelector('#ncspec').value,
+            diagnosis: createCase.querySelector('#ncdiag').value,
+            lockToken: getLocks()[p.patient_id] || lock.lockToken,
+          },
+        });
+        state.notice = `Created case ${res.case.case_code}`;
+        await openPatient(p.patient_id);
+      } catch (e) { showFormError(e.message); }
+    };
+    tools.appendChild(createCase);
+
+    if (d.cases.length) {
+      const plan = el(`<div class="panel nested"><h3>Add treatment plan (estimate)</h3>
+        <div class="grid-2">
+          <div class="field"><label>Case</label><select id="plcase">${d.cases.map((c) => `<option value="${c.case_id}">${esc(c.case_code)}</option>`).join('')}</select></div>
+          <div class="field"><label>Estimated cost (€)</label><input id="plcost" type="number" step="0.01" value="100" /></div>
+          <div class="field"><label>Sessions</label><input id="plsess" type="number" value="1" /></div>
+          <div class="field"><label>Summary</label><input id="plsum" value="Treatment plan" /></div>
+        </div>
+        <button class="primary" id="plbtn">Save plan</button></div>`);
+      plan.querySelector('#plbtn').onclick = async () => {
+        try {
+          const res = await api(`/cases/${plan.querySelector('#plcase').value}/plans`, {
+            method: 'POST',
+            body: {
+              summary: plan.querySelector('#plsum').value,
+              estimatedCost: Number(plan.querySelector('#plcost').value),
+              plannedSessions: Number(plan.querySelector('#plsess').value),
+            },
+          });
+          state.notice = res.overBudgetWarning || `Plan saved (${money(res.plan.estimated_cost)})`;
+          await openPatient(p.patient_id);
+        } catch (e) { showFormError(e.message); }
+      };
+      tools.appendChild(plan);
+
+      const actual = el(`<div class="panel nested"><h3>Record actual cost</h3>
+        <div class="grid-2">
+          <div class="field"><label>Case</label><select id="accase">${d.cases.map((c) => `<option value="${c.case_id}">${esc(c.case_code)}</option>`).join('')}</select></div>
+          <div class="field"><label>Amount (€)</label><input id="acamt" type="number" step="0.01" value="100" /></div>
+          <div class="field"><label>Variance reason (if ≠ estimate)</label><input id="acvar" /></div>
+          <div class="field"><label>Notes</label><input id="acnotes" /></div>
+        </div>
+        <button class="primary" id="acbtn">Record ACTUAL</button></div>`);
+      actual.querySelector('#acbtn').onclick = async () => {
+        try {
+          const res = await api('/finance/transactions', {
+            method: 'POST',
+            body: {
+              patientId: p.patient_id,
+              caseId: Number(actual.querySelector('#accase').value),
+              transactionType: 'ACTUAL',
+              amount: Number(actual.querySelector('#acamt').value),
+              varianceReason: actual.querySelector('#acvar').value || undefined,
+              notes: actual.querySelector('#acnotes').value || undefined,
+            },
+          });
+          state.notice = res.budgetWarning || `Actual recorded ${money(res.transaction.amount)}`;
+          await openPatient(p.patient_id);
+        } catch (e) { showFormError(e.message); }
+      };
+      tools.appendChild(actual);
+    }
+  }
+
+  const clin = el(`<div class="panel"><h3>Clinical records (specialty-specific)</h3>
+    <p class="help">Specialty fields are visible only to matching clinicians (and sysadmin). Cross-specialty viewers see a redacted notice.</p></div>`);
   d.clinicalRecords.forEach((r) => {
+    let body;
+    if (r.clinical_redacted) {
+      body = '<div class="banner lock-held">Clinical specialty data hidden (cross-specialty isolation). Only the owning specialty role and System Admin can view these fields.</div>';
+    } else if (r.specialty_data && typeof r.specialty_data === 'object') {
+      const rows = Object.entries(r.specialty_data).map(([k, v]) => `<tr><th>${esc(k)}</th><td>${esc(Array.isArray(v) ? v.join(', ') : v)}</td></tr>`).join('');
+      body = `<table class="kv">${rows}</table>`;
+    } else {
+      body = `<pre class="json">${esc(JSON.stringify(r.specialty_data, null, 2))}</pre>`;
+    }
     clin.appendChild(el(`<div style="margin-bottom:0.75rem">
-      <div><strong>${r.case_code}</strong> · ${String(r.visit_date).slice(0,10)} · ${r.specialty_code}</div>
-      <div class="muted">${r.observations||''}</div>
-      <div class="muted">Progress: ${r.progress_notes||'—'}</div>
-      ${r.clinical_redacted
-        ? '<div class="banner lock-held">Clinical specialty data hidden (cross-specialty isolation).</div>'
-        : `<pre class="json">${JSON.stringify(r.specialty_data, null, 2)}</pre>`}
+      <div><strong>${esc(r.case_code)}</strong> · ${esc(String(r.visit_date).slice(0, 10))} · ${esc(r.specialty_code)}</div>
+      <div class="muted">Observations: ${esc(r.observations || '—')}</div>
+      <div class="muted">Doctor notes: ${esc(r.doctor_notes || '—')}</div>
+      <div class="muted">Progress notes: ${esc(r.progress_notes || '—')}</div>
+      ${body}
     </div>`));
   });
   wrap.appendChild(clin);
 
-  // Specialty clinical form when holding lock as dentist/podiatrist
-  if (lock.isLocked && lock.lockedByUserId === state.user.userId && ['DENTIST','PODIATRIST'].includes(state.user.role)) {
+  if (holding && ['DENTIST', 'PODIATRIST'].includes(state.user.role)) {
     const myCase = d.cases.find((c) => (state.user.role === 'DENTIST' ? c.specialty_code === 'DENTISTRY' : c.specialty_code === 'PODIATRY'));
     if (myCase) {
-      const form = el(`<div class="panel"><h3>Add ${myCase.specialty_code} clinical note</h3>
+      const form = el(`<div class="panel"><h3>Add ${esc(myCase.specialty_code)} clinical note</h3>
         <div class="field"><label>Observations</label><input id="cobs" /></div>
+        <div class="field"><label>Doctor notes</label><input id="cdoc" /></div>
         <div class="field"><label>Progress notes</label><input id="cprog" /></div>
         <div id="specFields"></div>
         <button class="primary" id="csave">Save clinical record</button></div>`);
@@ -320,7 +658,7 @@ function renderPatientDetail() {
           let specialtyData;
           if (myCase.specialty_code === 'DENTISTRY') {
             specialtyData = {
-              affected_teeth_fdi: form.querySelector('#teeth').value.split(',').map((s)=>s.trim()).filter(Boolean),
+              affected_teeth_fdi: form.querySelector('#teeth').value.split(',').map((s) => s.trim()).filter(Boolean),
               treatment_type: form.querySelector('#ttype').value,
               radiograph_findings: form.querySelector('#xray').value,
               periodontal_notes: form.querySelector('#perio').value,
@@ -338,54 +676,87 @@ function renderPatientDetail() {
             lockToken: getLocks()[p.patient_id] || lock.lockToken,
             body: {
               observations: form.querySelector('#cobs').value,
-              doctorNotes: form.querySelector('#cprog').value,
+              doctorNotes: form.querySelector('#cdoc').value,
+              progressNotes: form.querySelector('#cprog').value,
               specialtyData,
             },
           });
-          // Also patch progress via a second clinical write — progress_notes is on insert
-          state.notice = 'Clinical record saved.'; await openPatient(p.patient_id);
-        } catch (e) { state.error = e.message; render(); }
+          state.notice = 'Clinical record saved.';
+          await openPatient(p.patient_id);
+        } catch (e) { showFormError(e.message); }
       };
       wrap.appendChild(form);
+    } else {
+      wrap.appendChild(el(`<div class="panel nested"><p class="help">No ${state.user.role === 'DENTIST' ? 'DENTISTRY' : 'PODIATRY'} case yet — create one above to add clinical notes.</p></div>`));
     }
   }
 
   const att = el(`<div class="panel"><h3>Attachments</h3>
     <table><thead><tr><th>File</th><th>Case</th><th>Category</th><th>Description</th><th>Uploader</th><th>Date</th></tr></thead><tbody></tbody></table>
     <div id="attUpload"></div></div>`);
-  (d.attachments||[]).forEach((a) => {
-    att.querySelector('tbody').appendChild(el(`<tr>
-      <td>${a.file_name}</td><td>${a.case_code}</td><td>${a.category}</td>
-      <td>${a.description||''}</td><td>${a.uploader_name||''}</td>
-      <td>${new Date(a.uploaded_at).toLocaleString()}</td></tr>`));
+  (d.attachments || []).forEach((a) => {
+    const tr = el(`<tr>
+      <td><a href="#" data-id="${a.attachment_id}">${esc(a.file_name)}</a></td>
+      <td>${esc(a.case_code)}</td><td>${esc(a.category)}</td>
+      <td>${esc(a.description || '')}</td><td>${esc(a.uploader_name || '')}</td>
+      <td>${new Date(a.uploaded_at).toLocaleString()}</td></tr>`);
+    tr.querySelector('a').onclick = async (e) => {
+      e.preventDefault();
+      try {
+        const res = await api(`/patients/${p.patient_id}/attachments/${a.attachment_id}`, { raw: true, method: 'GET' });
+        if (!res.ok) throw new Error(`Download failed (${res.status})`);
+        const blob = await res.blob();
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.href = url; link.download = a.file_name; link.click();
+        URL.revokeObjectURL(url);
+      } catch (err) { showFormError(err.message); }
+    };
+    att.querySelector('tbody').appendChild(tr);
   });
-  if (lock.isLocked && lock.lockedByUserId === state.user.userId && ['DENTIST','PODIATRIST','SYSTEM_ADMIN'].includes(state.user.role)) {
-    const up = el(`<div style="margin-top:0.75rem" class="grid-2">
-      <div class="field"><label>Case</label><select id="acase">${d.cases.map((c)=>`<option value="${c.case_id}">${c.case_code}</option>`).join('')}</select></div>
-      <div class="field"><label>Category</label><select id="acat"><option>XRAY</option><option>PHOTOGRAPH</option><option>REPORT</option><option>OTHER</option></select></div>
-      <div class="field"><label>File name</label><input id="aname" value="note.txt" /></div>
-      <div class="field"><label>Description</label><input id="adesc" /></div>
-      <div class="field"><label>Text content</label><input id="abody" value="Demo attachment content" /></div>
-    </div><button class="primary" id="aup">Upload</button>`);
+  if (holding && ['DENTIST', 'PODIATRIST', 'SYSTEM_ADMIN'].includes(state.user.role)) {
+    const up = el(`<div class="upload-box" style="margin-top:0.75rem">
+      <div class="grid-2">
+        <div class="field"><label>Case</label><select id="acase">${d.cases.map((c) => `<option value="${c.case_id}">${esc(c.case_code)}</option>`).join('')}</select></div>
+        <div class="field"><label>Category</label><select id="acat"><option>XRAY</option><option>PHOTOGRAPH</option><option>REPORT</option><option>OTHER</option></select></div>
+        <div class="field"><label>Choose file</label><input id="afile" type="file" /></div>
+        <div class="field"><label>Description</label><input id="adesc" /></div>
+      </div>
+      <p class="help">Upload requires the edit lock. Images and text files are supported.</p>
+      <button class="primary" id="aup" type="button">Upload attachment</button>
+    </div>`);
     up.querySelector('#aup').onclick = async () => {
       try {
-        const content = up.querySelector('#abody').value;
-        const contentBase64 = btoa(content);
+        const file = up.querySelector('#afile').files?.[0];
+        if (!file) throw new Error('Choose a file to upload');
+        const contentBase64 = await new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => {
+            const result = String(reader.result || '');
+            const b64 = result.includes(',') ? result.split(',')[1] : result;
+            resolve(b64);
+          };
+          reader.onerror = () => reject(new Error('Could not read file'));
+          reader.readAsDataURL(file);
+        });
         await api(`/patients/${p.patient_id}/attachments`, {
           method: 'POST',
           lockToken: getLocks()[p.patient_id] || lock.lockToken,
           body: {
             caseId: Number(up.querySelector('#acase').value),
             category: up.querySelector('#acat').value,
-            fileName: up.querySelector('#aname').value,
+            fileName: file.name,
             description: up.querySelector('#adesc').value,
             contentBase64,
           },
         });
-        state.notice = 'Attachment uploaded.'; await openPatient(p.patient_id);
-      } catch (e) { state.error = e.message; render(); }
+        state.notice = 'Attachment uploaded.';
+        await openPatient(p.patient_id);
+      } catch (e) { showFormError(e.message); }
     };
     att.querySelector('#attUpload').appendChild(up);
+  } else if (canLock && !holding) {
+    att.querySelector('#attUpload').appendChild(el(`<p class="help">Acquire the edit lock to upload clinical attachments.</p>`));
   }
   wrap.appendChild(att);
 
@@ -393,15 +764,24 @@ function renderPatientDetail() {
     <thead><tr><th>Code</th><th>When</th><th>Dept</th><th>Type</th><th>Status</th><th>Reminder</th></tr></thead><tbody></tbody></table></div>`);
   d.appointments.forEach((a) => {
     ap.querySelector('tbody').appendChild(el(`<tr>
-      <td>${a.appointment_code}</td><td>${new Date(a.scheduled_start).toLocaleString()}</td>
-      <td>${a.department_name||''}</td><td>${a.appointment_type}</td><td>${a.status}</td>
-      <td>${a.reminder_channel||'—'} / ${a.reminder_lead_minutes||'?'}m / ${a.reminder_status}</td></tr>`));
+      <td>${esc(a.appointment_code)}</td><td>${new Date(a.scheduled_start).toLocaleString()}</td>
+      <td>${esc(a.department_name || '')}</td><td>${esc(a.appointment_type)}</td><td>${esc(a.status)}</td>
+      <td>${esc(a.reminder_channel || '—')} / ${a.reminder_lead_minutes || '?'}m / ${esc(a.reminder_status)}</td></tr>`));
   });
   wrap.appendChild(ap);
   renderShell(wrap);
 }
 
+function toLocalInputValue(iso) {
+  const d = new Date(iso);
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
 function renderAppointments() {
+  stopLockPoll();
+  const preselect = state._preselectPatientId;
+  state._preselectPatientId = null;
   const panel = el(`<div class="panel"><h3>Appointments</h3>
     <div class="row" style="margin-bottom:0.75rem">
       <button class="primary" id="dispatch" type="button">Dispatch mock reminders</button>
@@ -409,48 +789,64 @@ function renderAppointments() {
     <table><thead><tr><th>Code</th><th>Patient</th><th>Specialist</th><th>Dept</th><th>When</th><th>Status</th><th>Reminder</th><th></th></tr></thead>
     <tbody></tbody></table>
     <div id="sched"></div></div>`);
+
   state.appointments.forEach((a) => {
     const tr = el(`<tr>
-      <td>${a.appointment_code}</td><td>${a.patient_code} ${a.patient_name}</td>
-      <td>${a.specialist_name}</td><td>${a.department_name||a.specialty_code||''}</td>
-      <td>${new Date(a.scheduled_start).toLocaleString()}</td><td>${a.status}</td>
-      <td>${a.reminder_channel||'—'} / ${a.reminder_lead_minutes}m / ${a.reminder_status}</td>
+      <td>${esc(a.appointment_code)}</td><td>${esc(a.patient_code)} ${esc(a.patient_name)}</td>
+      <td>${esc(a.specialist_name)}</td><td>${esc(a.department_name || a.specialty_code || '')}</td>
+      <td>${new Date(a.scheduled_start).toLocaleString()}</td><td>${esc(a.status)}</td>
+      <td>${esc(a.reminder_channel || '—')} / ${a.reminder_lead_minutes}m / ${esc(a.reminder_status)}</td>
       <td class="row"></td></tr>`);
-    if (['ADMIN_RECEPTIONIST','SYSTEM_ADMIN'].includes(state.user.role) && !['CANCELLED','COMPLETED'].includes(a.status)) {
+    const cell = tr.querySelector('td:last-child');
+    if (['ADMIN_RECEPTIONIST', 'SYSTEM_ADMIN'].includes(state.user.role) && !['CANCELLED', 'COMPLETED'].includes(a.status)) {
+      const reschedWrap = el(`<span class="row"><input type="datetime-local" value="${toLocalInputValue(a.scheduled_start)}" style="width:auto" /><button type="button">Reschedule</button></span>`);
+      reschedWrap.querySelector('button').onclick = async () => {
+        try {
+          const local = reschedWrap.querySelector('input').value;
+          await api(`/appointments/${a.appointment_id}/reschedule`, {
+            method: 'PATCH',
+            body: { scheduledStart: new Date(local).toISOString() },
+          });
+          state.notice = `Rescheduled ${a.appointment_code}`;
+          await refreshPage();
+        } catch (e) { showFormError(e.message); }
+      };
       const cancel = el(`<button type="button">Cancel</button>`);
       cancel.onclick = async () => {
-        await api(`/appointments/${a.appointment_id}/status`, { method:'PATCH', body:{ status:'CANCELLED' } });
-        state.notice = `Cancelled ${a.appointment_code}`; await refreshPage();
-      };
-      const resched = el(`<button type="button">+1h</button>`);
-      resched.onclick = async () => {
         try {
-          const next = new Date(new Date(a.scheduled_start).getTime() + 3600000).toISOString();
-          await api(`/appointments/${a.appointment_id}/reschedule`, { method:'PATCH', body:{ scheduledStart: next } });
-          state.notice = `Rescheduled ${a.appointment_code}`; await refreshPage();
-        } catch (e) { state.error = e.message; render(); }
+          await api(`/appointments/${a.appointment_id}/status`, { method: 'PATCH', body: { status: 'CANCELLED' } });
+          state.notice = `Cancelled ${a.appointment_code}`;
+          await refreshPage();
+        } catch (e) { showFormError(e.message); }
       };
-      tr.querySelector('td:last-child').appendChild(resched);
-      tr.querySelector('td:last-child').appendChild(cancel);
+      cell.appendChild(reschedWrap);
+      cell.appendChild(cancel);
     }
     panel.querySelector('tbody').appendChild(tr);
   });
+
   panel.querySelector('#dispatch').onclick = async () => {
     try {
-      const res = await api('/appointments/reminders/dispatch', { method:'POST', body:{} });
-      state.notice = `Dispatched ${res.dispatched} mock reminder(s).`; await refreshPage();
-    } catch (e) { state.error = e.message; render(); }
+      const res = await api('/appointments/reminders/dispatch', { method: 'POST', body: {} });
+      state.notice = `Dispatched ${res.dispatched} mock reminder(s).`;
+      await refreshPage();
+    } catch (e) { showFormError(e.message); }
   };
-  if (['ADMIN_RECEPTIONIST','SYSTEM_ADMIN'].includes(state.user.role)) {
-    const sched = el(`<div class="panel"><h3>Schedule appointment</h3>
+
+  if (['ADMIN_RECEPTIONIST', 'SYSTEM_ADMIN'].includes(state.user.role)) {
+    const defaultPatient = preselect || state.patients[0]?.patient_id || '';
+    const sched = el(`<div class="panel nested"><h3>Schedule appointment</h3>
       <div class="grid-2">
-        <div class="field"><label>Patient id</label><input id="spid" placeholder="1" /></div>
-        <div class="field"><label>Specialist</label><select id="ssp">${state.specialists.map((s)=>`<option value="${s.specialist_id}">${s.full_name} (${s.specialty_code})</option>`).join('')}</select></div>
-        <div class="field"><label>Start (ISO)</label><input id="sst" value="${new Date(Date.now()+86400000).toISOString().slice(0,16)}" type="datetime-local" /></div>
+        <div class="field"><label>Patient</label>
+          <select id="spid">${state.patients.map((p) => `<option value="${p.patient_id}">${esc(p.patient_code)} — ${esc(p.full_name)}</option>`).join('')}</select></div>
+        <div class="field"><label>Specialist</label>
+          <select id="ssp">${state.specialists.map((s) => `<option value="${s.specialist_id}">${esc(s.full_name)} (${esc(s.specialty_code)})</option>`).join('')}</select></div>
+        <div class="field"><label>Start</label><input id="sst" value="${toLocalInputValue(new Date(Date.now() + 86400000).toISOString())}" type="datetime-local" /></div>
         <div class="field"><label>Duration min</label><input id="sdur" value="30" /></div>
         <div class="field"><label>Type</label><input id="stype" value="Consultation" /></div>
         <div class="field"><label>Reminder lead (min)</label><input id="slead" value="1440" /></div>
-      </div><button class="primary" id="sbtn">Create</button></div>`);
+      </div><button class="primary" id="sbtn">Create appointment</button></div>`);
+    if (defaultPatient) sched.querySelector('#spid').value = String(defaultPatient);
     sched.querySelector('#sbtn').onclick = async () => {
       try {
         const local = sched.querySelector('#sst').value;
@@ -466,8 +862,9 @@ function renderAppointments() {
             reminderChannel: 'EMAIL',
           },
         });
-        state.notice = 'Appointment created.'; await refreshPage();
-      } catch (e) { state.error = e.message; render(); }
+        state.notice = 'Appointment created.';
+        await refreshPage();
+      } catch (e) { showFormError(e.message); }
     };
     panel.querySelector('#sched').appendChild(sched);
   }
@@ -475,10 +872,26 @@ function renderAppointments() {
 }
 
 function renderFinance() {
+  stopLockPoll();
   const wrap = el(`<div></div>`);
-  if (state.johnFinance) {
-    const s = state.johnFinance.summary;
-    wrap.appendChild(el(`<div class="panel"><h3>John Smith (PAT-0001) — Appendix E</h3>
+  const isFinanceWriter = ['FINANCE_ACCOUNTANT', 'SYSTEM_ADMIN'].includes(state.user.role);
+
+  const picker = el(`<div class="panel"><h3>Finance</h3>
+    <p class="help">Select a patient to view balances and (for Finance/SysAdmin) record budgets, invoices, and payments.</p>
+    <div class="field" style="max-width:420px"><label>Patient</label>
+      <select id="fpat">${state.patients.map((p) => `<option value="${p.patient_id}">${esc(p.patient_code)} — ${esc(p.full_name)}</option>`).join('')}</select>
+    </div></div>`);
+  if (state.financePatientId) picker.querySelector('#fpat').value = String(state.financePatientId);
+  picker.querySelector('#fpat').onchange = async () => {
+    state.financePatientId = Number(picker.querySelector('#fpat').value);
+    await refreshPage();
+  };
+  wrap.appendChild(picker);
+
+  if (state.financeSummary) {
+    const s = state.financeSummary.summary;
+    const pat = state.financeSummary.patient;
+    wrap.appendChild(el(`<div class="panel"><h3>${esc(pat.full_name)} (${esc(pat.patient_code)})</h3>
       <div class="row">
         <span>Budget ${money(s.approved_budget)}</span>
         <span>Estimated ${money(s.total_estimated)}</span>
@@ -488,58 +901,262 @@ function renderFinance() {
         <span><strong>Outstanding ${money(s.outstanding_balance)}</strong></span>
       </div>
       <table style="margin-top:0.75rem"><thead><tr><th>Case</th><th>Est</th><th>Act</th><th>Var</th><th>Invoiced</th><th>Paid</th></tr></thead>
-      <tbody>${(state.johnFinance.caseFinance||[]).map((c)=>`<tr><td>${c.case_code}</td><td>${money(c.estimated)}</td><td>${money(c.actual)}</td><td>${money(c.variance)}</td><td>${money(c.invoiced)}</td><td>${money(c.paid)}</td></tr>`).join('')}</tbody></table>
+      <tbody>${(state.financeSummary.caseFinance || []).map((c) => `<tr><td>${esc(c.case_code)}</td><td>${money(c.estimated)}</td><td>${money(c.actual)}</td><td>${money(c.variance)}</td><td>${money(c.invoiced)}</td><td>${money(c.paid)}</td></tr>`).join('')}</tbody></table>
     </div>`));
   }
+
+  if (isFinanceWriter && state.financePatientId) {
+    const patientCases = (state.allCases || []).filter((c) => Number(c.patient_id) === Number(state.financePatientId));
+    const caseOpts = patientCases.map((c) => `<option value="${c.case_id}">${esc(c.case_code)} (${esc(c.status)})</option>`).join('');
+
+    const budget = el(`<div class="panel"><h3>Set / add budget</h3>
+      <div class="grid-2">
+        <div class="field"><label>Scope</label><select id="bscope"><option value="PATIENT">PATIENT</option><option value="CASE">CASE</option></select></div>
+        <div class="field"><label>Case (if CASE scope)</label><select id="bcase"><option value="">—</option>${caseOpts}</select></div>
+        <div class="field"><label>Approved amount (€)</label><input id="bamt" type="number" step="0.01" value="500" /></div>
+        <div class="field"><label>Notes</label><input id="bnotes" /></div>
+      </div>
+      <button class="primary" id="bbtn">Save budget</button></div>`);
+    budget.querySelector('#bbtn').onclick = async () => {
+      try {
+        const scope = budget.querySelector('#bscope').value;
+        await api('/finance/budgets', {
+          method: 'POST',
+          body: {
+            patientId: state.financePatientId,
+            scope,
+            caseId: scope === 'CASE' ? Number(budget.querySelector('#bcase').value) : undefined,
+            approvedAmount: Number(budget.querySelector('#bamt').value),
+            notes: budget.querySelector('#bnotes').value || undefined,
+          },
+        });
+        state.notice = 'Budget saved.';
+        await refreshPage();
+      } catch (e) { showFormError(e.message); }
+    };
+    wrap.appendChild(budget);
+
+    const inv = el(`<div class="panel"><h3>Issue invoice</h3>
+      <div class="grid-2">
+        <div class="field"><label>Case (optional)</label><select id="icase"><option value="">—</option>${caseOpts}</select></div>
+        <div class="field"><label>Total amount (€)</label><input id="iamt" type="number" step="0.01" value="100" /></div>
+        <div class="field"><label>Notes</label><input id="inotes" /></div>
+      </div>
+      <button class="primary" id="ibtn">Issue invoice</button></div>`);
+    inv.querySelector('#ibtn').onclick = async () => {
+      try {
+        const caseVal = inv.querySelector('#icase').value;
+        const res = await api('/finance/invoices', {
+          method: 'POST',
+          body: {
+            patientId: state.financePatientId,
+            caseId: caseVal ? Number(caseVal) : undefined,
+            totalAmount: Number(inv.querySelector('#iamt').value),
+            notes: inv.querySelector('#inotes').value || undefined,
+          },
+        });
+        state.notice = `Invoice ${res.invoice.invoice_number} issued.`;
+        await refreshPage();
+      } catch (e) { showFormError(e.message); }
+    };
+    wrap.appendChild(inv);
+
+    const pay = el(`<div class="panel"><h3>Record patient payment / refund / actual</h3>
+      <div class="grid-2">
+        <div class="field"><label>Type</label><select id="ttype"><option>PAYMENT</option><option>REFUND</option><option>ACTUAL</option></select></div>
+        <div class="field"><label>Amount (€)</label><input id="tamt" type="number" step="0.01" value="50" /></div>
+        <div class="field"><label>Case (optional / required for ACTUAL variance)</label><select id="tcase"><option value="">—</option>${caseOpts}</select></div>
+        <div class="field"><label>Payment method</label><input id="tmethod" value="CARD" /></div>
+        <div class="field"><label>Variance reason</label><input id="tvar" /></div>
+        <div class="field"><label>Notes</label><input id="tnotes" /></div>
+      </div>
+      <button class="primary" id="tbtn">Record transaction</button></div>`);
+    pay.querySelector('#tbtn').onclick = async () => {
+      try {
+        const caseVal = pay.querySelector('#tcase').value;
+        const res = await api('/finance/transactions', {
+          method: 'POST',
+          body: {
+            patientId: state.financePatientId,
+            caseId: caseVal ? Number(caseVal) : undefined,
+            transactionType: pay.querySelector('#ttype').value,
+            amount: Number(pay.querySelector('#tamt').value),
+            paymentMethod: pay.querySelector('#tmethod').value || undefined,
+            varianceReason: pay.querySelector('#tvar').value || undefined,
+            notes: pay.querySelector('#tnotes').value || undefined,
+          },
+        });
+        state.notice = res.budgetWarning || `Recorded ${res.transaction.transaction_type} ${money(res.transaction.amount)}`;
+        await refreshPage();
+      } catch (e) { showFormError(e.message); }
+    };
+    wrap.appendChild(pay);
+
+    const approve = el(`<div class="panel"><h3>Approve completed case (for specialist pay)</h3>
+      <div class="row">
+        <select id="apcase">${patientCases.filter((c) => ['COMPLETED', 'CLOSED'].includes(c.status)).map((c) => `<option value="${c.case_id}">${esc(c.case_code)} (${esc(c.status)}${c.finance_approved ? ', already approved' : ''})</option>`).join('') || '<option value="">No COMPLETED cases</option>'}</select>
+        <button class="primary" id="apbtn">Approve case</button>
+      </div></div>`);
+    approve.querySelector('#apbtn').onclick = async () => {
+      try {
+        const id = approve.querySelector('#apcase').value;
+        if (!id) throw new Error('No completed case selected');
+        await api(`/finance/cases/${id}/approve`, { method: 'POST', body: {} });
+        state.notice = 'Case finance-approved.';
+        await refreshPage();
+      } catch (e) { showFormError(e.message); }
+    };
+    wrap.appendChild(approve);
+
+    const calc = el(`<div class="panel"><h3>Calculate specialist payment</h3>
+      <div class="row">
+        <select id="spcase">${patientCases.map((c) => `<option value="${c.case_id}">${esc(c.case_code)}</option>`).join('') || '<option value="">No cases</option>'}</select>
+        <button class="primary" id="spbtn">Calculate</button>
+      </div></div>`);
+    calc.querySelector('#spbtn').onclick = async () => {
+      try {
+        const id = calc.querySelector('#spcase').value;
+        if (!id) throw new Error('Select a case');
+        const res = await api('/finance/specialist-payments/calculate', { method: 'POST', body: { caseId: Number(id) } });
+        state.notice = `Calculated ${res.payment.payment_code}: ${money(res.payment.calculated_amount)}`;
+        await refreshPage();
+      } catch (e) { showFormError(e.message); }
+    };
+    wrap.appendChild(calc);
+  }
+
   const pays = el(`<div class="panel"><h3>Specialist payments</h3>
-    <table><thead><tr><th>Code</th><th>Case</th><th>Specialist</th><th>Type</th><th>Amount</th><th>Status</th><th>Approver</th><th>Ref</th></tr></thead><tbody></tbody></table></div>`);
-  (state.payments||[]).forEach((p) => {
-    pays.querySelector('tbody').appendChild(el(`<tr>
-      <td>${p.payment_code}</td><td>${p.case_code}</td><td>${p.specialist_name}</td>
-      <td>${p.calculation_type}${p.rate_percent!=null?` ${p.rate_percent}%`:''}</td>
-      <td>${money(p.calculated_amount)}</td><td>${p.status}</td>
-      <td>${p.approved_by_name||'—'}</td><td>${p.payment_reference||'—'}</td></tr>`));
+    <table><thead><tr><th>Code</th><th>Case</th><th>Specialist</th><th>Type</th><th>Amount</th><th>Status</th><th>Approver</th><th>Ref</th><th></th></tr></thead><tbody></tbody></table></div>`);
+  (state.payments || []).forEach((p) => {
+    const tr = el(`<tr>
+      <td>${esc(p.payment_code)}</td><td>${esc(p.case_code)}</td><td>${esc(p.specialist_name)}</td>
+      <td>${esc(p.calculation_type)}${p.rate_percent != null ? ` ${p.rate_percent}%` : ''}</td>
+      <td>${money(p.calculated_amount)}</td><td>${esc(p.status)}</td>
+      <td>${esc(p.approved_by_name || '—')}</td><td>${esc(p.payment_reference || '—')}</td>
+      <td class="row"></td></tr>`);
+    if (isFinanceWriter && !['PAID', 'CANCELLED'].includes(p.status)) {
+      ['APPROVED', 'PAID', 'CANCELLED'].forEach((st) => {
+        if (st === p.status) return;
+        const b = el(`<button type="button">${st}</button>`);
+        b.onclick = async () => {
+          try {
+            await api(`/finance/specialist-payments/${p.payment_id}/status`, {
+              method: 'PATCH',
+              body: { status: st, paymentReference: st === 'PAID' ? `REF-${Date.now()}` : undefined },
+            });
+            state.notice = `${p.payment_code} → ${st}`;
+            await refreshPage();
+          } catch (e) { showFormError(e.message); }
+        };
+        tr.querySelector('td:last-child').appendChild(b);
+      });
+    }
+    pays.querySelector('tbody').appendChild(tr);
   });
   wrap.appendChild(pays);
   renderShell(wrap);
 }
 
 function renderReports() {
-  const r = state.report || { cases: [], specialistPayments: [] };
-  const panel = el(`<div class="panel"><h3>Case & period financial report (2026)</h3>
+  stopLockPoll();
+  const r = state.report || { cases: [], specialistPayments: [], from: state.reportFrom, to: state.reportTo };
+  const panel = el(`<div class="panel"><h3>Case & period financial report</h3>
+    <div class="row" style="margin-bottom:0.75rem">
+      <div class="field" style="margin:0"><label>From</label><input id="rfrom" type="date" value="${esc(state.reportFrom)}" /></div>
+      <div class="field" style="margin:0"><label>To</label><input id="rto" type="date" value="${esc(state.reportTo)}" /></div>
+      <button class="primary" id="rgo" type="button">Apply</button>
+    </div>
+    <p class="muted">Showing ${esc(r.from || state.reportFrom)} → ${esc(r.to || state.reportTo)}</p>
     <table><thead><tr><th>Case</th><th>Patient</th><th>Status</th><th>Est</th><th>Act</th><th>Invoiced</th><th>Paid</th><th>Payout</th></tr></thead>
-    <tbody>${r.cases.map((c)=>`<tr>
-      <td>${c.case_code}</td><td>${c.patient_code}</td><td>${c.status}${c.finance_approved?' / approved':''}</td>
+    <tbody>${(r.cases || []).map((c) => `<tr>
+      <td>${esc(c.case_code)}</td><td>${esc(c.patient_code)}</td><td>${esc(c.status)}${c.finance_approved ? ' / approved' : ''}</td>
       <td>${money(c.estimated)}</td><td>${money(c.actual)}</td><td>${money(c.invoiced)}</td><td>${money(c.paid)}</td>
-      <td>${c.payment_code?`${c.payment_code} ${money(c.calculated_amount)}`:'—'}</td></tr>`).join('')}</tbody></table>
+      <td>${c.payment_code ? `${esc(c.payment_code)} ${money(c.calculated_amount)}` : '—'}</td></tr>`).join('')}</tbody></table>
     <h3 style="margin-top:1rem">Specialist payments in period</h3>
     <table><thead><tr><th>Code</th><th>Case</th><th>Specialist</th><th>Amount</th><th>When</th><th>Status</th></tr></thead>
-    <tbody>${r.specialistPayments.map((p)=>`<tr>
-      <td>${p.payment_code}</td><td>${p.case_code}</td><td>${p.specialist_name}</td>
-      <td>${money(p.calculated_amount)}</td><td>${new Date(p.calculated_at).toLocaleString()}</td><td>${p.status}</td></tr>`).join('')}</tbody></table>
+    <tbody>${(r.specialistPayments || []).map((p) => `<tr>
+      <td>${esc(p.payment_code)}</td><td>${esc(p.case_code)}</td><td>${esc(p.specialist_name)}</td>
+      <td>${money(p.calculated_amount)}</td><td>${new Date(p.calculated_at).toLocaleString()}</td><td>${esc(p.status)}</td></tr>`).join('')}</tbody></table>
   </div>`);
+  panel.querySelector('#rgo').onclick = async () => {
+    state.reportFrom = panel.querySelector('#rfrom').value;
+    state.reportTo = panel.querySelector('#rto').value;
+    await refreshPage();
+  };
   renderShell(panel);
 }
 
 function renderAudit() {
+  stopLockPoll();
   const wrap = el(`<div></div>`);
   if (state.user.role === 'SYSTEM_ADMIN') {
+    const lease = (state.settings || []).find((s) => s.setting_key === 'lock_lease_minutes');
     wrap.appendChild(el(`<div class="panel"><h3>Specialties / departments</h3>
       <table><thead><tr><th>Code</th><th>Name</th><th>Department</th><th>Pay rule</th></tr></thead>
-      <tbody>${(state.specialties||[]).map((s)=>`<tr>
-        <td>${s.code}</td><td>${s.name}</td><td>${s.department_name}</td>
-        <td>${s.payment_calc_type} ${s.payment_calc_type==='PERCENTAGE'?s.specialist_rate_percent+'%':money(s.fixed_fee_amount)}</td>
+      <tbody>${(state.specialties || []).map((s) => `<tr>
+        <td>${esc(s.code)}</td><td>${esc(s.name)}</td><td>${esc(s.department_name)}</td>
+        <td>${esc(s.payment_calc_type)} ${s.payment_calc_type === 'PERCENTAGE' ? `${s.specialist_rate_percent}%` : money(s.fixed_fee_amount)}</td>
       </tr>`).join('')}</tbody></table>
-      <p class="muted">Lock lease minutes are stored in system_settings (default 15). Sysadmin can PATCH /api/admin/settings/lock_lease_minutes.</p>
     </div>`));
+
+    const createSpec = el(`<div class="panel"><h3>Create specialty</h3>
+      <div class="grid-2">
+        <div class="field"><label>Code</label><input id="scode" placeholder="ORTHO" /></div>
+        <div class="field"><label>Name</label><input id="sname" placeholder="Orthodontics" /></div>
+        <div class="field"><label>Department</label><input id="sdept" placeholder="Dental" /></div>
+        <div class="field"><label>Case prefix</label><input id="sprefix" placeholder="ORT" /></div>
+        <div class="field"><label>Pay type</label><select id="spay"><option>PERCENTAGE</option><option>FIXED_FEE</option></select></div>
+        <div class="field"><label>Rate % / fixed fee</label><input id="srate" type="number" value="60" /></div>
+      </div>
+      <button class="primary" id="sbtn">Create specialty</button></div>`);
+    createSpec.querySelector('#sbtn').onclick = async () => {
+      try {
+        const pay = createSpec.querySelector('#spay').value;
+        const rate = Number(createSpec.querySelector('#srate').value);
+        await api('/admin/specialties', {
+          method: 'POST',
+          body: {
+            code: createSpec.querySelector('#scode').value,
+            name: createSpec.querySelector('#sname').value,
+            departmentName: createSpec.querySelector('#sdept').value,
+            caseCodePrefix: createSpec.querySelector('#sprefix').value,
+            paymentCalcType: pay,
+            ratePercent: pay === 'PERCENTAGE' ? rate : undefined,
+            fixedFeeAmount: pay === 'FIXED_FEE' ? rate : undefined,
+          },
+        });
+        state.notice = 'Specialty created.';
+        await refreshPage();
+      } catch (e) { showFormError(e.message); }
+    };
+    wrap.appendChild(createSpec);
+
+    const leaseForm = el(`<div class="panel"><h3>Lock lease minutes</h3>
+      <p class="help">Current value: <strong>${esc(lease?.setting_value || '15')}</strong> (default 15). Uses PUT /api/admin/settings/lock_lease_minutes.</p>
+      <div class="row">
+        <input id="lease" type="number" min="1" max="240" value="${esc(lease?.setting_value || '15')}" style="max-width:120px" />
+        <button class="primary" id="leaseBtn">Save lease</button>
+      </div></div>`);
+    leaseForm.querySelector('#leaseBtn').onclick = async () => {
+      try {
+        await api('/admin/settings/lock_lease_minutes', {
+          method: 'PUT',
+          body: { value: Number(leaseForm.querySelector('#lease').value) },
+        });
+        state.notice = 'Lock lease updated.';
+        await refreshPage();
+      } catch (e) { showFormError(e.message); }
+    };
+    wrap.appendChild(leaseForm);
   }
+
   const panel = el(`<div class="panel"><h3>Audit log</h3>
     <table><thead><tr><th>When</th><th>Actor</th><th>Entity</th><th>Action</th><th>Reason</th></tr></thead><tbody></tbody></table></div>`);
   state.auditLogs.forEach((a) => {
     panel.querySelector('tbody').appendChild(el(`<tr>
       <td>${new Date(a.occurred_at).toLocaleString()}</td>
-      <td>${a.actor_username||'—'}</td><td>${a.entity_type} ${a.entity_id}</td>
-      <td>${a.action}</td><td>${a.reason||''}</td></tr>`));
+      <td>${esc(a.actor_username || '—')}</td><td>${esc(a.entity_type)} ${esc(a.entity_id)}</td>
+      <td>${esc(a.action)}</td><td>${esc(a.reason || '')}</td></tr>`));
   });
   wrap.appendChild(panel);
   renderShell(wrap);
