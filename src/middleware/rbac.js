@@ -2,55 +2,46 @@ import { pool } from '../db/pool.js';
 import { writeAuditLog } from '../utils/audit.js';
 import { forbidden } from '../utils/errors.js';
 
-export const ROLES = {
-  ADMIN_RECEPTIONIST: 'ADMIN_RECEPTIONIST',
-  DENTIST: 'DENTIST',
-  PODIATRIST: 'PODIATRIST',
-  OTHER_SPECIALIST: 'OTHER_SPECIALIST',
-  FINANCE_ACCOUNTANT: 'FINANCE_ACCOUNTANT',
-  SYSTEM_ADMIN: 'SYSTEM_ADMIN',
-};
-
-export const SPECIALIST_ROLES = [
-  ROLES.DENTIST,
-  ROLES.PODIATRIST,
-  ROLES.OTHER_SPECIALIST,
-];
-
-export function isSpecialistRole(roleCode) {
-  return SPECIALIST_ROLES.includes(roleCode);
-}
-
-export async function logAccessDenied(req, entityType, entityId, reason) {
-  try {
-    await writeAuditLog(pool, {
-      actorUserId: req.user?.userId || null,
-      entityType,
-      entityId: entityId || 'N/A',
-      action: 'ACCESS_DENIED',
-      newValue: {
-        method: req.method,
-        path: req.originalUrl,
-        roleCode: req.user?.roleCode || null,
-      },
-      reason,
-      ipAddress: req.ip,
-    });
-  } catch {
-    // Do not mask primary 403 error if audit insert fails
-  }
-}
-
-export function requireRoles(...allowedRoles) {
+export function requireRoles(...roles) {
   return async (req, _res, next) => {
-    if (!req.user) {
-      return next(forbidden('Authentication required'));
+    try {
+      if (!req.user || !roles.includes(req.user.role)) {
+        await writeAuditLog(pool, {
+          actorUserId: req.user?.userId ?? null,
+          entityType: 'ACCESS',
+          entityId: req.path,
+          action: 'ACCESS_DENIED',
+          details: { required: roles, role: req.user?.role || null, method: req.method },
+          reason: 'RBAC denial',
+        });
+        throw forbidden(`Role ${req.user?.role || 'anonymous'} cannot access this resource`);
+      }
+      next();
+    } catch (err) {
+      next(err);
     }
-    if (!allowedRoles.includes(req.user.roleCode)) {
-      const reason = `Role ${req.user.roleCode} is not permitted on ${req.method} ${req.originalUrl}`;
-      await logAccessDenied(req, 'ROUTE', req.originalUrl, reason);
-      return next(forbidden(reason));
-    }
-    return next();
   };
+}
+
+/** Clinical write/read limited to matching specialty roles. */
+export function specialtyRoleForCode(code) {
+  if (code === 'DENTISTRY') return 'DENTIST';
+  if (code === 'PODIATRY') return 'PODIATRIST';
+  return 'OTHER_SPECIALIST';
+}
+
+export async function assertSpecialtyClinicalAccess(user, specialtyCode) {
+  const needed = specialtyRoleForCode(specialtyCode);
+  if (user.role === 'SYSTEM_ADMIN') return;
+  if (user.role !== needed) {
+    await writeAuditLog(pool, {
+      actorUserId: user.userId,
+      entityType: 'CLINICAL',
+      entityId: specialtyCode,
+      action: 'ACCESS_DENIED',
+      details: { role: user.role, specialty: specialtyCode },
+      reason: 'Cross-specialty clinical isolation',
+    });
+    throw forbidden(`Role ${user.role} cannot access ${specialtyCode} clinical data`);
+  }
 }

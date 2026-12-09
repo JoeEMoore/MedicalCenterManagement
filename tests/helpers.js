@@ -13,9 +13,7 @@ export async function resetAndSeed() {
 }
 
 export async function loginAs(username, password = 'DemoPass123!') {
-  const res = await request(app)
-    .post('/api/auth/login')
-    .send({ username, password });
+  const res = await request(app).post('/api/auth/login').send({ username, password });
   if (res.status !== 200) {
     throw new Error(`Login failed for ${username}: ${res.status} ${JSON.stringify(res.body)}`);
   }
@@ -35,4 +33,14 @@ export async function acquireLock(token, patientId) {
     throw new Error(`Lock acquire failed: ${res.status} ${JSON.stringify(res.body)}`);
   }
   return res.body.lock;
+}
+
+export async function patientIdByCode(code) {
+  const { rows } = await pool.query('SELECT patient_id FROM patients WHERE patient_code = $1', [code]);
+  return rows[0].patient_id;
+}
+
+export async function caseIdByCode(code) {
+  const { rows } = await pool.query('SELECT case_id FROM cases WHERE case_code = $1', [code]);
+  return rows[0].case_id;
 }

@@ -10,9 +10,7 @@ export async function resetDatabase({ seed = true } = {}) {
     GRANT ALL ON SCHEMA public TO PUBLIC;
   `);
   await runMigrations();
-  if (seed) {
-    await seedDatabase();
-  }
+  if (seed) await seedDatabase();
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
