@@ -246,17 +246,25 @@ function renderShell(content) {
 }
 
 async function openPatient(id) {
-  state.page = 'patient';
-  const [detail, specialties] = await Promise.all([
-    api(`/patients/${id}`),
-    api('/admin/specialties').catch(() => ({ specialties: state.specialties || [] })),
-  ]);
-  state.specialties = specialties.specialties || state.specialties || [];
-  state.patientDetail = detail;
-  const lock = state.patientDetail.lock;
-  if (lock?.isLocked && lock.lockedByUserId === state.user.userId) startLockPoll(id);
-  else stopLockPoll();
-  render();
+  try {
+    state.page = 'patient';
+    const [detail, specialties] = await Promise.all([
+      api(`/patients/${id}`),
+      api('/admin/specialties').catch(() => ({ specialties: state.specialties || [] })),
+    ]);
+    state.specialties = specialties.specialties || state.specialties || [];
+    state.patientDetail = detail;
+    const lock = state.patientDetail.lock;
+    if (lock?.isLocked && lock.lockedByUserId === state.user.userId) startLockPoll(id);
+    else stopLockPoll();
+    render();
+  } catch (err) {
+    state.error = err.message || String(err);
+    state.page = 'patients';
+    state.patientDetail = null;
+    stopLockPoll();
+    await refreshPage();
+  }
 }
 
 async function acquireThenEdit(patientId) {
@@ -738,6 +746,7 @@ function renderPatientDetail() {
     att.querySelector('tbody').appendChild(tr);
   });
   if (holding && ['DENTIST', 'PODIATRIST', 'SYSTEM_ADMIN'].includes(state.user.role)) {
+    // Must be a single root element: el() only returns firstElementChild.
     const up = el(`<div class="upload-box" style="margin-top:0.75rem">
       <div class="grid-2">
         <div class="field"><label>Case</label><select id="acase">${d.cases.map((c) => `<option value="${c.case_id}">${esc(c.case_code)}</option>`).join('')}</select></div>
