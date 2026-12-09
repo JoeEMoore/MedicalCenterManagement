@@ -1,5 +1,6 @@
 # Design notes
 
-The **authoritative course schema** is [`db/schema.sql`](../../db/schema.sql) (simplified ER).
+- [`erd-diagram.md`](erd-diagram.md) — simplified ER diagram (presentation)
+- [`requirements-analysis.md`](requirements-analysis.md), [`use-cases.md`](use-cases.md), [`domain-model.md`](domain-model.md)
 
-Files in this folder are earlier analysis drafts and may describe a more elaborate model (payment-rule engines, invoice layers, specialty template schemas, rooms/GiST, etc.) that was intentionally trimmed for the course submission.
+The **authoritative course schema** is [`db/schema.sql`](../../db/schema.sql).
