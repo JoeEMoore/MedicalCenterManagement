@@ -322,6 +322,11 @@ CREATE TABLE audit_logs (
     reason         TEXT
 );
 
+-- =============================================================================
+-- Database triggers (course demos of integrity rules enforced in PostgreSQL)
+-- =============================================================================
+
+-- 1) audit_logs is append-only: block UPDATE and DELETE.
 CREATE OR REPLACE FUNCTION fn_prevent_audit_log_mutation()
 RETURNS TRIGGER AS $$
 BEGIN
@@ -332,6 +337,84 @@ $$ LANGUAGE plpgsql;
 CREATE TRIGGER trg_audit_logs_immutable
     BEFORE UPDATE OR DELETE ON audit_logs
     FOR EACH ROW EXECUTE FUNCTION fn_prevent_audit_log_mutation();
+
+-- 2) Patient identity codes are immutable after insert (PAT-XXXX).
+CREATE OR REPLACE FUNCTION fn_patients_immutable_code()
+RETURNS TRIGGER AS $$
+BEGIN
+    IF NEW.patient_code IS DISTINCT FROM OLD.patient_code THEN
+        RAISE EXCEPTION 'patient_code is immutable (cannot change % to %)',
+            OLD.patient_code, NEW.patient_code;
+    END IF;
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE TRIGGER trg_patients_immutable_code
+    BEFORE UPDATE ON patients
+    FOR EACH ROW EXECUTE FUNCTION fn_patients_immutable_code();
+
+-- 3) Case specialty must match the responsible specialist's specialty.
+CREATE OR REPLACE FUNCTION fn_cases_specialty_matches_specialist()
+RETURNS TRIGGER AS $$
+DECLARE
+    specialist_specialty_id BIGINT;
+BEGIN
+    SELECT specialty_id INTO specialist_specialty_id
+    FROM specialists
+    WHERE specialist_id = NEW.responsible_specialist_id;
+
+    IF specialist_specialty_id IS NULL THEN
+        RAISE EXCEPTION 'responsible specialist % not found', NEW.responsible_specialist_id;
+    END IF;
+
+    IF specialist_specialty_id <> NEW.specialty_id THEN
+        RAISE EXCEPTION
+            'case specialty_id % must match responsible specialist specialty_id %',
+            NEW.specialty_id, specialist_specialty_id;
+    END IF;
+
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE TRIGGER trg_cases_specialty_matches_specialist
+    BEFORE INSERT OR UPDATE OF specialty_id, responsible_specialist_id ON cases
+    FOR EACH ROW EXECUTE FUNCTION fn_cases_specialty_matches_specialist();
+
+-- 4) When a case becomes COMPLETED, stamp completed_date if missing.
+CREATE OR REPLACE FUNCTION fn_cases_stamp_completed_date()
+RETURNS TRIGGER AS $$
+BEGIN
+    IF NEW.status = 'COMPLETED'
+       AND (TG_OP = 'INSERT' OR OLD.status IS DISTINCT FROM 'COMPLETED')
+       AND NEW.completed_date IS NULL THEN
+        NEW.completed_date := CURRENT_DATE;
+    END IF;
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE TRIGGER trg_cases_stamp_completed_date
+    BEFORE INSERT OR UPDATE OF status, completed_date ON cases
+    FOR EACH ROW EXECUTE FUNCTION fn_cases_stamp_completed_date();
+
+-- 5) When a lock is RELEASED, stamp released_at if missing.
+CREATE OR REPLACE FUNCTION fn_record_locks_stamp_released_at()
+RETURNS TRIGGER AS $$
+BEGIN
+    IF NEW.status = 'RELEASED'
+       AND OLD.status IS DISTINCT FROM 'RELEASED'
+       AND NEW.released_at IS NULL THEN
+        NEW.released_at := now();
+    END IF;
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE TRIGGER trg_record_locks_stamp_released_at
+    BEFORE UPDATE OF status, released_at ON record_locks
+    FOR EACH ROW EXECUTE FUNCTION fn_record_locks_stamp_released_at();
 
 INSERT INTO system_settings (setting_key, setting_value) VALUES
     ('lock_lease_minutes', '15');

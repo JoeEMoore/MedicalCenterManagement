@@ -20,7 +20,7 @@ Readable SQL is the point of the repo:
 | Specialist pay | `specialties.specialist_rate_percent` (default **60%**) × case actuals |
 | Locks | One `ACTIVE` lock per patient (partial unique index), 15-minute lease, read-only while locked |
 | RBAC | Six roles on `users.role`; clinical isolation dentist ↔ podiatrist |
-| Audit | Append-only `audit_logs` (DB trigger blocks UPDATE/DELETE) |
+| Audit / triggers | Append-only `audit_logs`; also immutable `patient_code`, case↔specialist specialty match, auto `completed_date` / `released_at` |
 
 ---
 
@@ -81,7 +81,7 @@ Password for all: **`DemoPass123!`**
 npm test
 ```
 
-Suites: finance (Appendix E/F + rate calc), RBAC + audit immutability, record locks.  
+Suites: finance (Appendix E/F + rate calc), RBAC + audit immutability, record locks, DB triggers.  
 Evidence: [`docs/TEST_EVIDENCE.md`](docs/TEST_EVIDENCE.md). User guide: [`docs/USER_GUIDE.md`](docs/USER_GUIDE.md).
 
 ---

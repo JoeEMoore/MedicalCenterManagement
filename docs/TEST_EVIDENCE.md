@@ -1,6 +1,6 @@
 # Test Evidence
 
-**Date:** 2026-12-08 (Europe/Paris)  
+**Date:** 2026-12-09 (Europe/Paris)  
 **Command:** `npm test`  
 **Environment:** Node.js 22, PostgreSQL 16 (`mcms_test`), `db/schema.sql` + `db/seed.sql`
 
@@ -13,13 +13,14 @@
 | Finance | `tests/financial.test.js` | 6 | Pass |
 | Locks | `tests/locks.test.js` | 3 | Pass |
 | RBAC | `tests/rbac.test.js` | 7 | Pass |
-| **Total** | | **16** | **16 pass / 0 fail** |
+| Triggers | `tests/triggers.test.js` | 5 | Pass |
+| **Total** | | **21** | **21 pass / 0 fail** |
 
-Highlights: Appendix E (incl. invoiced €300 / outstanding €50), finance-approval gate + 60% payout, variance reason, case/period report, lock request + optimistic version, specialist appointment overlap `409`.
+Highlights: Appendix E (incl. invoiced €300 / outstanding €50), finance-approval gate + 60% payout, variance reason, case/period report, lock request + optimistic version, specialist appointment overlap `409`, and DB triggers (audit append-only, immutable `patient_code`, case/specialty match, `completed_date` / `released_at` stamps).
 
 ```text
-# tests 16
-# suites 3
-# pass 16
+# tests 21
+# suites 4
+# pass 21
 # fail 0
 ```
