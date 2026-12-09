@@ -1,52 +1,61 @@
 -- =============================================================================
--- Medical Center Management System — Course Schema (simplified, FR-complete)
--- =============================================================================
--- Relationship legend (FK → parent):
---   users                ← login accounts / actors (roles on the row)
---   specialties          ← clinical departments (code e.g. DENTISTRY)
---   specialists          ← User 1—1 Specialist; Specialist N—1 Specialty
---   patients             ← people under care (no FK parent)
---   cases                ← Patient + Specialty + responsible Specialist
---   clinical_records     ← Case (visit notes + specialty_data JSON)
---   treatment_plans      ← Case (estimates)
---   attachments          ← Patient + Case (+ optional uploader User)
---   appointments         ← Patient + Specialist + Specialty (+ optional Case)
---   budgets              ← Patient; optional Case when scope = CASE
---   invoices             ← Patient (+ optional Case / creator User)
---   financial_transactions ← Patient (+ optional Case / Invoice / creator)
---   specialist_payments  ← Specialist + Case (+ optional approver User)
---   record_locks         ← Patient + locking User (one ACTIVE lock per patient)
---   lock_access_requests ← Patient + requesting User
---   audit_logs           ← optional actor User (append-only)
+-- DATABASE STRUCTURE (schema)
+-- This file creates all tables, rules, and triggers for the course app.
+--
+-- How to read it:
+--   PRIMARY KEY  = unique id for each row
+--   REFERENCES   = link to another table (foreign key)
+--   CHECK        = only allow certain values
+--   UNIQUE       = no duplicates in that column
+--
+-- Big picture links:
+--   User → Specialist → Specialty
+--   Patient → Case → ClinicalRecord / TreatmentPlan / Attachment
+--   Patient → Appointment / Budget / Invoice / FinancialTransaction / RecordLock
+--   Specialist + Case → SpecialistPayment
 -- =============================================================================
 
+-- Needed so lock tokens can be random UUIDs
 CREATE EXTENSION IF NOT EXISTS pgcrypto;
 
--- Login accounts. role drives RBAC; no parent table.
+
+-- ---------------------------------------------------------------------------
+-- USERS = login accounts
+-- role decides what the person is allowed to do in the app
+-- ---------------------------------------------------------------------------
 CREATE TABLE users (
-    user_id         BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    username        VARCHAR(64)  NOT NULL UNIQUE,
+    user_id         BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, -- auto id
+    username        VARCHAR(64)  NOT NULL UNIQUE,                    -- login name
     email           VARCHAR(255) NOT NULL UNIQUE,
     full_name       VARCHAR(150) NOT NULL,
-    password_hash   TEXT         NOT NULL,
-    role            VARCHAR(32)  NOT NULL
+    password_hash   TEXT         NOT NULL,                           -- stored hashed, not plain text
+    role            VARCHAR(32)  NOT NULL                            -- access-control role
                     CHECK (role IN (
                         'ADMIN_RECEPTIONIST', 'DENTIST', 'PODIATRIST',
                         'OTHER_SPECIALIST', 'FINANCE_ACCOUNTANT', 'SYSTEM_ADMIN'
                     )),
-    is_active       BOOLEAN      NOT NULL DEFAULT TRUE,
+    is_active       BOOLEAN      NOT NULL DEFAULT TRUE,              -- false = cannot log in
     created_at      TIMESTAMPTZ  NOT NULL DEFAULT now()
 );
 
--- Key/value config (e.g. lock lease minutes). Standalone.
+
+-- ---------------------------------------------------------------------------
+-- SYSTEM SETTINGS = simple key/value config
+-- Example: lock_lease_minutes = how long an edit lock lasts
+-- ---------------------------------------------------------------------------
 CREATE TABLE system_settings (
     setting_key    VARCHAR(64) PRIMARY KEY,
     setting_value  TEXT NOT NULL,
     updated_at     TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
--- Clinical specialty catalog. code is the short unique id (DENTISTRY, PODIATRY).
--- case_code_prefix feeds case codes (DEN-001, POD-001). Standalone parent.
+
+-- ---------------------------------------------------------------------------
+-- SPECIALTIES = dentistry, podiatry, etc.
+-- code          = short id used in code (DENTISTRY)
+-- case_code_prefix = used to build case codes like DEN-001
+-- specialist_rate_percent = default doctor pay % (60)
+-- ---------------------------------------------------------------------------
 CREATE TABLE specialties (
     specialty_id            BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     code                    VARCHAR(32)  NOT NULL UNIQUE,
@@ -61,23 +70,30 @@ CREATE TABLE specialties (
     is_active               BOOLEAN NOT NULL DEFAULT TRUE
 );
 
--- Clinician profile: each row is one User practicing one Specialty.
--- Rel: specialists.user_id      → users.user_id           (1 User : 0..1 Specialist)
--- Rel: specialists.specialty_id → specialties.specialty_id (N Specialists : 1 Specialty)
+
+-- ---------------------------------------------------------------------------
+-- SPECIALISTS = a user who treats patients in one specialty
+-- Links: user_id → users, specialty_id → specialties
+-- ---------------------------------------------------------------------------
 CREATE TABLE specialists (
     specialist_id   BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    user_id         BIGINT NOT NULL UNIQUE REFERENCES users(user_id),
-    specialty_id    BIGINT NOT NULL REFERENCES specialties(specialty_id),
+    user_id         BIGINT NOT NULL UNIQUE REFERENCES users(user_id),           -- one specialist profile per user
+    specialty_id    BIGINT NOT NULL REFERENCES specialties(specialty_id),       -- which specialty they practice
     license_number  VARCHAR(64) UNIQUE
 );
 
+
+-- Counter used when creating new patient codes (PAT-0001, PAT-0002, ...)
 CREATE SEQUENCE seq_patient_code START WITH 1 INCREMENT BY 1;
 
--- Patient demographics. version supports optimistic concurrency with locks.
--- Standalone parent for cases, appointments, budgets, locks, etc.
+
+-- ---------------------------------------------------------------------------
+-- PATIENTS = people under care
+-- version = bumps on each save; used with locks so two tabs cannot overwrite
+-- ---------------------------------------------------------------------------
 CREATE TABLE patients (
     patient_id             BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    patient_code           VARCHAR(32)  NOT NULL UNIQUE,
+    patient_code           VARCHAR(32)  NOT NULL UNIQUE,             -- public id like PAT-0001
     full_name              VARCHAR(150) NOT NULL,
     date_of_birth          DATE         NOT NULL CHECK (date_of_birth <= CURRENT_DATE),
     phone                  VARCHAR(40),
@@ -89,29 +105,35 @@ CREATE TABLE patients (
     created_at             TIMESTAMPTZ  NOT NULL DEFAULT now()
 );
 
--- Concurrent edit lock on a patient record (15-min lease via settings).
--- Rel: record_locks.patient_id        → patients.patient_id  (N locks history : 1 Patient)
--- Rel: record_locks.locked_by_user_id → users.user_id        (N locks : 1 User holder)
--- Partial unique index: at most one ACTIVE lock per patient.
+
+-- ---------------------------------------------------------------------------
+-- RECORD LOCKS = "only one person may edit this patient right now"
+-- Links: patient_id → patients, locked_by_user_id → users
+-- lock_token = secret given to the holder; edits must send this token
+-- ACTIVE status means the hold is currently on
+-- ---------------------------------------------------------------------------
 CREATE TABLE record_locks (
     lock_id            BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     patient_id         BIGINT NOT NULL REFERENCES patients(patient_id) ON DELETE CASCADE,
     locked_by_user_id  BIGINT NOT NULL REFERENCES users(user_id),
     lock_token         UUID   NOT NULL UNIQUE DEFAULT gen_random_uuid(),
     locked_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
-    expires_at         TIMESTAMPTZ NOT NULL,
-    released_at        TIMESTAMPTZ,
+    expires_at         TIMESTAMPTZ NOT NULL,                          -- lease end time
+    released_at        TIMESTAMPTZ,                                  -- filled when released
     status             VARCHAR(20) NOT NULL DEFAULT 'ACTIVE'
                        CHECK (status IN ('ACTIVE', 'RELEASED', 'EXPIRED')),
     CHECK (expires_at > locked_at)
 );
 
+-- Rule: only ONE active lock per patient at a time
 CREATE UNIQUE INDEX idx_record_locks_one_active
     ON record_locks(patient_id) WHERE status = 'ACTIVE';
 
--- Queue entry when someone wants the lock held by another user.
--- Rel: lock_access_requests.patient_id           → patients.patient_id
--- Rel: lock_access_requests.requested_by_user_id → users.user_id
+
+-- ---------------------------------------------------------------------------
+-- LOCK ACCESS REQUESTS = "please release when you can"
+-- Used when someone else holds the lock and you want a turn
+-- ---------------------------------------------------------------------------
 CREATE TABLE lock_access_requests (
     request_id           BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     patient_id           BIGINT NOT NULL REFERENCES patients(patient_id) ON DELETE CASCADE,
@@ -122,21 +144,22 @@ CREATE TABLE lock_access_requests (
     requested_at         TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
--- One clinical case for a patient in one specialty (e.g. DEN-001, POD-001).
--- Rel: cases.patient_id                → patients.patient_id       (N Cases : 1 Patient)
--- Rel: cases.specialty_id              → specialties.specialty_id  (N Cases : 1 Specialty)
--- Rel: cases.responsible_specialist_id → specialists.specialist_id (N Cases : 1 Specialist)
--- Rel: cases.finance_approved_by       → users.user_id             (optional approver)
+
+-- ---------------------------------------------------------------------------
+-- CASES = one treatment episode for one patient in one specialty
+-- Example: DEN-001 dentistry case + POD-001 podiatry case for same patient
+-- Links: patient, specialty, responsible specialist, optional finance approver
+-- ---------------------------------------------------------------------------
 CREATE TABLE cases (
     case_id                    BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    case_code                  VARCHAR(32) NOT NULL UNIQUE,
+    case_code                  VARCHAR(32) NOT NULL UNIQUE,          -- e.g. DEN-001
     patient_id                 BIGINT NOT NULL REFERENCES patients(patient_id),
     specialty_id               BIGINT NOT NULL REFERENCES specialties(specialty_id),
     responsible_specialist_id  BIGINT NOT NULL REFERENCES specialists(specialist_id),
     status                     VARCHAR(24) NOT NULL DEFAULT 'OPEN'
                                CHECK (status IN ('OPEN', 'IN_PROGRESS', 'COMPLETED', 'CLOSED', 'CANCELLED')),
     primary_diagnosis          TEXT,
-    finance_approved           BOOLEAN NOT NULL DEFAULT FALSE,
+    finance_approved           BOOLEAN NOT NULL DEFAULT FALSE,       -- needed before specialist payout
     finance_approved_by        BIGINT REFERENCES users(user_id),
     finance_approved_at        TIMESTAMPTZ,
     opened_date                DATE NOT NULL DEFAULT CURRENT_DATE,
@@ -144,8 +167,11 @@ CREATE TABLE cases (
     CHECK (completed_date IS NULL OR completed_date >= opened_date)
 );
 
--- Visit / clinical note belonging to a case. specialty_data holds dental/podiatry JSON.
--- Rel: clinical_records.case_id → cases.case_id  (N Records : 1 Case; cascade delete)
+
+-- ---------------------------------------------------------------------------
+-- CLINICAL RECORDS = notes from a visit
+-- specialty_data = JSON bag for teeth/foot fields (keeps schema simple)
+-- ---------------------------------------------------------------------------
 CREATE TABLE clinical_records (
     record_id       BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     case_id         BIGINT NOT NULL REFERENCES cases(case_id) ON DELETE CASCADE,
@@ -157,8 +183,10 @@ CREATE TABLE clinical_records (
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
--- Planned treatment / cost estimate for a case.
--- Rel: treatment_plans.case_id → cases.case_id  (N Plans : 1 Case; cascade delete)
+
+-- ---------------------------------------------------------------------------
+-- TREATMENT PLANS = planned work + estimated cost
+-- ---------------------------------------------------------------------------
 CREATE TABLE treatment_plans (
     plan_id          BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     case_id          BIGINT NOT NULL REFERENCES cases(case_id) ON DELETE CASCADE,
@@ -170,10 +198,10 @@ CREATE TABLE treatment_plans (
     created_at       TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
--- Clinical file linked to both the patient and the owning case.
--- Rel: attachments.patient_id  → patients.patient_id  (N Attachments : 1 Patient)
--- Rel: attachments.case_id     → cases.case_id        (N Attachments : 1 Case)
--- Rel: attachments.uploaded_by → users.user_id        (optional uploader)
+
+-- ---------------------------------------------------------------------------
+-- ATTACHMENTS = files linked to a patient and a case (x-ray, photo, report)
+-- ---------------------------------------------------------------------------
 CREATE TABLE attachments (
     attachment_id   BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     patient_id      BIGINT NOT NULL REFERENCES patients(patient_id) ON DELETE CASCADE,
@@ -182,26 +210,26 @@ CREATE TABLE attachments (
                     CHECK (category IN ('XRAY', 'PHOTOGRAPH', 'ASSESSMENT_IMAGE', 'REPORT', 'OTHER')),
     file_name       VARCHAR(255) NOT NULL,
     description     TEXT,
-    storage_key     TEXT NOT NULL UNIQUE,
+    storage_key     TEXT NOT NULL UNIQUE,                            -- where the file is stored on disk
     uploaded_by     BIGINT REFERENCES users(user_id),
     uploaded_at     TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
+
 CREATE SEQUENCE seq_appointment_code START WITH 1001 INCREMENT BY 1;
 
--- Scheduled visit. May optionally link to an existing case.
--- Rel: appointments.patient_id         → patients.patient_id
--- Rel: appointments.specialist_id      → specialists.specialist_id
--- Rel: appointments.specialty_id       → specialties.specialty_id
--- Rel: appointments.case_id            → cases.case_id            (optional; null on case delete)
--- Rel: appointments.created_by_user_id → users.user_id            (optional receptionist/admin)
+
+-- ---------------------------------------------------------------------------
+-- APPOINTMENTS = booked visits
+-- Reminder_* columns are for the mock reminder demo (no real SMS/email)
+-- ---------------------------------------------------------------------------
 CREATE TABLE appointments (
     appointment_id      BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    appointment_code    VARCHAR(32) NOT NULL UNIQUE,
+    appointment_code    VARCHAR(32) NOT NULL UNIQUE,                 -- e.g. APT-1001
     patient_id          BIGINT NOT NULL REFERENCES patients(patient_id),
     specialist_id       BIGINT NOT NULL REFERENCES specialists(specialist_id),
     specialty_id        BIGINT NOT NULL REFERENCES specialties(specialty_id),
-    case_id             BIGINT REFERENCES cases(case_id) ON DELETE SET NULL,
+    case_id             BIGINT REFERENCES cases(case_id) ON DELETE SET NULL, -- optional link
     scheduled_start     TIMESTAMPTZ NOT NULL,
     duration_minutes    INTEGER NOT NULL CHECK (duration_minutes > 0 AND duration_minutes <= 480),
     appointment_type    VARCHAR(100) NOT NULL,
@@ -217,9 +245,12 @@ CREATE TABLE appointments (
     created_at          TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
--- Approved money envelope: PATIENT-wide or CASE-scoped.
--- Rel: budgets.patient_id → patients.patient_id  (required)
--- Rel: budgets.case_id    → cases.case_id        (required only when scope = CASE)
+
+-- ---------------------------------------------------------------------------
+-- BUDGETS = money allowed
+-- scope PATIENT = whole patient envelope
+-- scope CASE    = money for one case (case_id required)
+-- ---------------------------------------------------------------------------
 CREATE TABLE budgets (
     budget_id        BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     patient_id       BIGINT NOT NULL REFERENCES patients(patient_id),
@@ -234,12 +265,13 @@ CREATE TABLE budgets (
     )
 );
 
+
 CREATE SEQUENCE seq_invoice_number START WITH 1 INCREMENT BY 1;
 
--- Bill issued to a patient, optionally for one case.
--- Rel: invoices.patient_id → patients.patient_id
--- Rel: invoices.case_id    → cases.case_id      (optional)
--- Rel: invoices.created_by → users.user_id      (optional finance user)
+
+-- ---------------------------------------------------------------------------
+-- INVOICES = bills issued to the patient
+-- ---------------------------------------------------------------------------
 CREATE TABLE invoices (
     invoice_id      BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     invoice_number  VARCHAR(40) NOT NULL UNIQUE,
@@ -254,11 +286,13 @@ CREATE TABLE invoices (
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
--- Money movement: ACTUAL cost, patient PAYMENT, or REFUND.
--- Rel: financial_transactions.patient_id         → patients.patient_id
--- Rel: financial_transactions.case_id            → cases.case_id      (optional)
--- Rel: financial_transactions.invoice_id         → invoices.invoice_id (optional)
--- Rel: financial_transactions.created_by_user_id → users.user_id      (optional)
+
+-- ---------------------------------------------------------------------------
+-- FINANCIAL TRANSACTIONS = money movements
+-- ACTUAL  = real treatment cost
+-- PAYMENT = patient paid the clinic
+-- REFUND  = money returned
+-- ---------------------------------------------------------------------------
 CREATE TABLE financial_transactions (
     transaction_id      BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     patient_id          BIGINT NOT NULL REFERENCES patients(patient_id),
@@ -267,7 +301,7 @@ CREATE TABLE financial_transactions (
     transaction_type    VARCHAR(20) NOT NULL
                         CHECK (transaction_type IN ('ACTUAL', 'PAYMENT', 'REFUND')),
     amount              NUMERIC(12, 2) NOT NULL CHECK (amount > 0),
-    variance_reason     TEXT,
+    variance_reason     TEXT,                                        -- why actual ≠ estimate
     transaction_date    TIMESTAMPTZ NOT NULL DEFAULT now(),
     payment_method      VARCHAR(32)
                         CHECK (payment_method IS NULL OR payment_method IN (
@@ -278,16 +312,17 @@ CREATE TABLE financial_transactions (
     created_at          TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
+
 CREATE SEQUENCE seq_payment_code START WITH 1 INCREMENT BY 1;
 
--- Specialist remuneration calculated from a completed/approved case.
--- Rel: specialist_payments.specialist_id       → specialists.specialist_id
--- Rel: specialist_payments.case_id             → cases.case_id
--- Rel: specialist_payments.approved_by_user_id → users.user_id  (optional finance approver)
--- Partial unique: one non-cancelled payment row per (case, specialist).
+
+-- ---------------------------------------------------------------------------
+-- SPECIALIST PAYMENTS = what the clinic owes a doctor for a case
+-- Usually: actual_basis × rate_percent (e.g. 180 × 60% = 108)
+-- ---------------------------------------------------------------------------
 CREATE TABLE specialist_payments (
     payment_id           BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    payment_code         VARCHAR(32) NOT NULL UNIQUE,
+    payment_code         VARCHAR(32) NOT NULL UNIQUE,                -- e.g. PAY-001
     specialist_id        BIGINT NOT NULL REFERENCES specialists(specialist_id),
     case_id              BIGINT NOT NULL REFERENCES cases(case_id),
     actual_basis         NUMERIC(12, 2) NOT NULL CHECK (actual_basis >= 0),
@@ -305,25 +340,30 @@ CREATE TABLE specialist_payments (
     created_at           TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
+-- Rule: one live payout row per specialist+case (cancelled ones ignored)
 CREATE UNIQUE INDEX idx_specialist_payments_one_active
     ON specialist_payments(case_id, specialist_id)
     WHERE status <> 'CANCELLED';
 
--- Append-only security/clinical/finance audit trail.
--- Rel: audit_logs.actor_user_id → users.user_id  (optional; system events may be null)
+
+-- ---------------------------------------------------------------------------
+-- AUDIT LOGS = history of important actions (who did what, when)
+-- Append-only: a trigger blocks UPDATE and DELETE
+-- ---------------------------------------------------------------------------
 CREATE TABLE audit_logs (
     audit_log_id   BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    actor_user_id  BIGINT REFERENCES users(user_id),
-    entity_type    VARCHAR(64) NOT NULL,
-    entity_id      VARCHAR(64) NOT NULL,
-    action         VARCHAR(32) NOT NULL,
+    actor_user_id  BIGINT REFERENCES users(user_id),                 -- who did it (can be null)
+    entity_type    VARCHAR(64) NOT NULL,                             -- e.g. PATIENT, CASE
+    entity_id      VARCHAR(64) NOT NULL,                             -- which row
+    action         VARCHAR(32) NOT NULL,                             -- e.g. CREATE, APPROVE
     occurred_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
     details        JSONB,
     reason         TEXT
 );
 
+
 -- =============================================================================
--- Triggers (simple labels)
+-- TRIGGERS = automatic database rules
 --   1. Audit protect
 --   2. Patient code lock
 --   3. Specialty match
@@ -332,7 +372,7 @@ CREATE TABLE audit_logs (
 --   6. No double booking
 -- =============================================================================
 
--- 1. Audit protect — block UPDATE/DELETE on audit_logs
+-- 1. Audit protect — nobody can change or delete audit history
 CREATE OR REPLACE FUNCTION fn_prevent_audit_log_mutation()
 RETURNS TRIGGER AS $$
 BEGIN
@@ -345,7 +385,7 @@ CREATE TRIGGER trg_audit_logs_immutable
     FOR EACH ROW EXECUTE FUNCTION fn_prevent_audit_log_mutation();
 COMMENT ON TRIGGER trg_audit_logs_immutable ON audit_logs IS '1. Audit protect';
 
--- 2. Patient code lock — patient_code cannot change
+-- 2. Patient code lock — PAT-XXXX never changes after create
 CREATE OR REPLACE FUNCTION fn_patients_immutable_code()
 RETURNS TRIGGER AS $$
 BEGIN
@@ -362,7 +402,7 @@ CREATE TRIGGER trg_patients_immutable_code
     FOR EACH ROW EXECUTE FUNCTION fn_patients_immutable_code();
 COMMENT ON TRIGGER trg_patients_immutable_code ON patients IS '2. Patient code lock';
 
--- 3. Specialty match — case specialty must match specialist
+-- 3. Specialty match — dentist cannot be responsible for a podiatry case
 CREATE OR REPLACE FUNCTION fn_cases_specialty_matches_specialist()
 RETURNS TRIGGER AS $$
 DECLARE
@@ -391,7 +431,7 @@ CREATE TRIGGER trg_cases_specialty_matches_specialist
     FOR EACH ROW EXECUTE FUNCTION fn_cases_specialty_matches_specialist();
 COMMENT ON TRIGGER trg_cases_specialty_matches_specialist ON cases IS '3. Specialty match';
 
--- 4. Complete date — set completed_date when status becomes COMPLETED
+-- 4. Complete date — when status becomes COMPLETED, fill completed_date
 CREATE OR REPLACE FUNCTION fn_cases_stamp_completed_date()
 RETURNS TRIGGER AS $$
 BEGIN
@@ -409,7 +449,7 @@ CREATE TRIGGER trg_cases_stamp_completed_date
     FOR EACH ROW EXECUTE FUNCTION fn_cases_stamp_completed_date();
 COMMENT ON TRIGGER trg_cases_stamp_completed_date ON cases IS '4. Complete date';
 
--- 5. Release time — set released_at when lock becomes RELEASED
+-- 5. Release time — when a lock is RELEASED, fill released_at
 CREATE OR REPLACE FUNCTION fn_record_locks_stamp_released_at()
 RETURNS TRIGGER AS $$
 BEGIN
@@ -427,13 +467,14 @@ CREATE TRIGGER trg_record_locks_stamp_released_at
     FOR EACH ROW EXECUTE FUNCTION fn_record_locks_stamp_released_at();
 COMMENT ON TRIGGER trg_record_locks_stamp_released_at ON record_locks IS '5. Release time';
 
--- 6. No double booking — specialist cannot overlap PENDING/CONFIRMED slots
+-- 6. No double booking — same specialist cannot have two overlapping live appointments
 CREATE OR REPLACE FUNCTION fn_appointments_no_double_booking()
 RETURNS TRIGGER AS $$
 DECLARE
     conflict_code VARCHAR(32);
     new_end TIMESTAMPTZ;
 BEGIN
+    -- Finished/cancelled slots do not block the calendar
     IF NEW.status NOT IN ('PENDING', 'CONFIRMED') THEN
         RETURN NEW;
     END IF;
@@ -465,8 +506,12 @@ CREATE TRIGGER trg_appointments_no_double_booking
     FOR EACH ROW EXECUTE FUNCTION fn_appointments_no_double_booking();
 COMMENT ON TRIGGER trg_appointments_no_double_booking ON appointments IS '6. No double booking';
 
+
+-- ---------------------------------------------------------------------------
+-- Starter rows that every fresh database needs
+-- ---------------------------------------------------------------------------
 INSERT INTO system_settings (setting_key, setting_value) VALUES
-    ('lock_lease_minutes', '15');
+    ('lock_lease_minutes', '15');   -- edit locks last 15 minutes by default
 
 INSERT INTO specialties (code, name, department_name, case_code_prefix, payment_calc_type, specialist_rate_percent, fixed_fee_amount) VALUES
     ('DENTISTRY', 'Dentistry', 'Dentistry Department', 'DEN', 'PERCENTAGE', 60.00, NULL),
