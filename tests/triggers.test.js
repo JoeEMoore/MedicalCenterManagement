@@ -93,4 +93,29 @@ describe('Database triggers', () => {
     assert.equal(released[0].status, 'RELEASED');
     assert.ok(released[0].released_at, 'released_at should be stamped by trigger');
   });
+
+  it('blocks specialist double-booking of overlapping PENDING/CONFIRMED slots', async () => {
+    // Seed APT-1005: Dr Brown 2026-12-10 11:30Z for 45 minutes.
+    const patientId = await patientIdByCode('PAT-0003');
+    const { rows: brown } = await pool.query(
+      `SELECT sp.specialist_id, s.specialty_id
+       FROM specialists sp
+       JOIN users u ON u.user_id = sp.user_id
+       JOIN specialties s ON s.specialty_id = sp.specialty_id
+       WHERE u.username = 'dr.brown'`,
+    );
+    await assert.rejects(
+      () => pool.query(
+        `INSERT INTO appointments (
+           appointment_code, patient_id, specialist_id, specialty_id,
+           scheduled_start, duration_minutes, appointment_type, status
+         ) VALUES (
+           'APT-OVERLAP', $1, $2, $3,
+           '2026-12-10T11:45:00Z', 30, 'Double-book attempt', 'PENDING'
+         )`,
+        [patientId, brown[0].specialist_id, brown[0].specialty_id],
+      ),
+      /double-booking|overlaps appointment/i,
+    );
+  });
 });

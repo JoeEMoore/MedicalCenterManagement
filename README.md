@@ -20,7 +20,7 @@ Readable SQL is the point of the repo:
 | Specialist pay | `specialties.specialist_rate_percent` (default **60%**) × case actuals |
 | Locks | One `ACTIVE` lock per patient (partial unique index), 15-minute lease, read-only while locked |
 | RBAC | Six roles on `users.role`; clinical isolation dentist ↔ podiatrist |
-| Audit / triggers | Append-only `audit_logs`; also immutable `patient_code`, case↔specialist specialty match, auto `completed_date` / `released_at` |
+| Audit / triggers | Append-only `audit_logs`; immutable `patient_code`; case↔specialist specialty match; auto `completed_date` / `released_at`; no specialist double-booking |
 
 ---
 

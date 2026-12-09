@@ -416,6 +416,44 @@ CREATE TRIGGER trg_record_locks_stamp_released_at
     BEFORE UPDATE OF status, released_at ON record_locks
     FOR EACH ROW EXECUTE FUNCTION fn_record_locks_stamp_released_at();
 
+-- 6) No double-booking: a specialist cannot have overlapping PENDING/CONFIRMED appointments.
+CREATE OR REPLACE FUNCTION fn_appointments_no_double_booking()
+RETURNS TRIGGER AS $$
+DECLARE
+    conflict_code VARCHAR(32);
+    new_end TIMESTAMPTZ;
+BEGIN
+    -- Cancelled / completed / missed slots do not block the calendar.
+    IF NEW.status NOT IN ('PENDING', 'CONFIRMED') THEN
+        RETURN NEW;
+    END IF;
+
+    new_end := NEW.scheduled_start + make_interval(mins => NEW.duration_minutes);
+
+    SELECT a.appointment_code INTO conflict_code
+    FROM appointments a
+    WHERE a.specialist_id = NEW.specialist_id
+      AND a.status IN ('PENDING', 'CONFIRMED')
+      AND (TG_OP = 'INSERT' OR a.appointment_id <> NEW.appointment_id)
+      AND a.scheduled_start < new_end
+      AND (a.scheduled_start + make_interval(mins => a.duration_minutes)) > NEW.scheduled_start
+    LIMIT 1;
+
+    IF conflict_code IS NOT NULL THEN
+        RAISE EXCEPTION
+            'specialist double-booking: overlaps appointment %',
+            conflict_code;
+    END IF;
+
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE TRIGGER trg_appointments_no_double_booking
+    BEFORE INSERT OR UPDATE OF specialist_id, scheduled_start, duration_minutes, status
+    ON appointments
+    FOR EACH ROW EXECUTE FUNCTION fn_appointments_no_double_booking();
+
 INSERT INTO system_settings (setting_key, setting_value) VALUES
     ('lock_lease_minutes', '15');
 
