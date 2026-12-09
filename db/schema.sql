@@ -323,10 +323,16 @@ CREATE TABLE audit_logs (
 );
 
 -- =============================================================================
--- Database triggers (course demos of integrity rules enforced in PostgreSQL)
+-- Triggers (simple labels)
+--   1. Audit protect
+--   2. Patient code lock
+--   3. Specialty match
+--   4. Complete date
+--   5. Release time
+--   6. No double booking
 -- =============================================================================
 
--- 1) audit_logs is append-only: block UPDATE and DELETE.
+-- 1. Audit protect — block UPDATE/DELETE on audit_logs
 CREATE OR REPLACE FUNCTION fn_prevent_audit_log_mutation()
 RETURNS TRIGGER AS $$
 BEGIN
@@ -337,8 +343,9 @@ $$ LANGUAGE plpgsql;
 CREATE TRIGGER trg_audit_logs_immutable
     BEFORE UPDATE OR DELETE ON audit_logs
     FOR EACH ROW EXECUTE FUNCTION fn_prevent_audit_log_mutation();
+COMMENT ON TRIGGER trg_audit_logs_immutable ON audit_logs IS '1. Audit protect';
 
--- 2) Patient identity codes are immutable after insert (PAT-XXXX).
+-- 2. Patient code lock — patient_code cannot change
 CREATE OR REPLACE FUNCTION fn_patients_immutable_code()
 RETURNS TRIGGER AS $$
 BEGIN
@@ -353,8 +360,9 @@ $$ LANGUAGE plpgsql;
 CREATE TRIGGER trg_patients_immutable_code
     BEFORE UPDATE ON patients
     FOR EACH ROW EXECUTE FUNCTION fn_patients_immutable_code();
+COMMENT ON TRIGGER trg_patients_immutable_code ON patients IS '2. Patient code lock';
 
--- 3) Case specialty must match the responsible specialist's specialty.
+-- 3. Specialty match — case specialty must match specialist
 CREATE OR REPLACE FUNCTION fn_cases_specialty_matches_specialist()
 RETURNS TRIGGER AS $$
 DECLARE
@@ -381,8 +389,9 @@ $$ LANGUAGE plpgsql;
 CREATE TRIGGER trg_cases_specialty_matches_specialist
     BEFORE INSERT OR UPDATE OF specialty_id, responsible_specialist_id ON cases
     FOR EACH ROW EXECUTE FUNCTION fn_cases_specialty_matches_specialist();
+COMMENT ON TRIGGER trg_cases_specialty_matches_specialist ON cases IS '3. Specialty match';
 
--- 4) When a case becomes COMPLETED, stamp completed_date if missing.
+-- 4. Complete date — set completed_date when status becomes COMPLETED
 CREATE OR REPLACE FUNCTION fn_cases_stamp_completed_date()
 RETURNS TRIGGER AS $$
 BEGIN
@@ -398,8 +407,9 @@ $$ LANGUAGE plpgsql;
 CREATE TRIGGER trg_cases_stamp_completed_date
     BEFORE INSERT OR UPDATE OF status, completed_date ON cases
     FOR EACH ROW EXECUTE FUNCTION fn_cases_stamp_completed_date();
+COMMENT ON TRIGGER trg_cases_stamp_completed_date ON cases IS '4. Complete date';
 
--- 5) When a lock is RELEASED, stamp released_at if missing.
+-- 5. Release time — set released_at when lock becomes RELEASED
 CREATE OR REPLACE FUNCTION fn_record_locks_stamp_released_at()
 RETURNS TRIGGER AS $$
 BEGIN
@@ -415,15 +425,15 @@ $$ LANGUAGE plpgsql;
 CREATE TRIGGER trg_record_locks_stamp_released_at
     BEFORE UPDATE OF status, released_at ON record_locks
     FOR EACH ROW EXECUTE FUNCTION fn_record_locks_stamp_released_at();
+COMMENT ON TRIGGER trg_record_locks_stamp_released_at ON record_locks IS '5. Release time';
 
--- 6) No double-booking: a specialist cannot have overlapping PENDING/CONFIRMED appointments.
+-- 6. No double booking — specialist cannot overlap PENDING/CONFIRMED slots
 CREATE OR REPLACE FUNCTION fn_appointments_no_double_booking()
 RETURNS TRIGGER AS $$
 DECLARE
     conflict_code VARCHAR(32);
     new_end TIMESTAMPTZ;
 BEGIN
-    -- Cancelled / completed / missed slots do not block the calendar.
     IF NEW.status NOT IN ('PENDING', 'CONFIRMED') THEN
         RETURN NEW;
     END IF;
@@ -453,6 +463,7 @@ CREATE TRIGGER trg_appointments_no_double_booking
     BEFORE INSERT OR UPDATE OF specialist_id, scheduled_start, duration_minutes, status
     ON appointments
     FOR EACH ROW EXECUTE FUNCTION fn_appointments_no_double_booking();
+COMMENT ON TRIGGER trg_appointments_no_double_booking ON appointments IS '6. No double booking';
 
 INSERT INTO system_settings (setting_key, setting_value) VALUES
     ('lock_lease_minutes', '15');
