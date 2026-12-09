@@ -1,23 +1,16 @@
--- =============================================================================
 -- DEMO DATA (seed)
 -- Password for every login: DemoPass123!
---
 -- Main story: John Smith (PAT-0001) is treated by BOTH dentistry and podiatry.
 -- Money to remember for John:
 --   Budget 500 | Estimate 340 | Actual 300 | Paid 250 | Outstanding 50
 --   Specialist pay at 60%: Brown 108, Wilson 72
---
 -- Tip: we look up ids with small subqueries like
 --   (SELECT patient_id FROM patients WHERE patient_code = 'PAT-0001')
 -- so you do not need big JOIN blocks.
 -- Specialties DENTISTRY / PODIATRY already exist from schema.sql.
--- =============================================================================
 
-
--- ---------------------------------------------------------------------------
 -- 1. USERS = people who can log in
 --    role decides what screens/buttons they are allowed to use
--- ---------------------------------------------------------------------------
 INSERT INTO users (username, email, full_name, password_hash, role) VALUES
     ('receptionist', 'anna.lopez@mcms.local',    'Anna Lopez',        '$2a$10$JfG91BVxnHU1dSI2e/u37OShmzKKw5RoViy.eS6apZ6Zyyish.J8W', 'ADMIN_RECEPTIONIST'),
     ('dr.brown',     'michael.brown@mcms.local', 'Dr. Michael Brown', '$2a$10$JfG91BVxnHU1dSI2e/u37OShmzKKw5RoViy.eS6apZ6Zyyish.J8W', 'DENTIST'),
@@ -25,11 +18,8 @@ INSERT INTO users (username, email, full_name, password_hash, role) VALUES
     ('finance',      'marcus.vance@mcms.local',  'Marcus Vance',      '$2a$10$JfG91BVxnHU1dSI2e/u37OShmzKKw5RoViy.eS6apZ6Zyyish.J8W', 'FINANCE_ACCOUNTANT'),
     ('sysadmin',     'clara.admin@mcms.local',   'Clara Admin',       '$2a$10$JfG91BVxnHU1dSI2e/u37OShmzKKw5RoViy.eS6apZ6Zyyish.J8W', 'SYSTEM_ADMIN');
 
-
--- ---------------------------------------------------------------------------
 -- 2. SPECIALISTS = link a login user to one specialty
---    Brown → Dentistry, Wilson → Podiatry
--- ---------------------------------------------------------------------------
+--    Brown -> Dentistry, Wilson -> Podiatry
 INSERT INTO specialists (user_id, specialty_id, license_number) VALUES
 (
     (SELECT user_id FROM users WHERE username = 'dr.brown'),
@@ -42,11 +32,8 @@ INSERT INTO specialists (user_id, specialty_id, license_number) VALUES
     'POD-LIC-2089'
 );
 
-
--- ---------------------------------------------------------------------------
 -- 3. PATIENTS = people receiving care
 --    PAT-0001 John Smith is the dual-specialty demo patient
--- ---------------------------------------------------------------------------
 INSERT INTO patients (patient_code, full_name, date_of_birth, phone, email, address, emergency_contact, medical_notes) VALUES
 (
     'PAT-0001', 'John Smith', '1985-05-15', '+34 600 000 000', 'john@example.com',
@@ -67,11 +54,8 @@ INSERT INTO patients (patient_code, full_name, date_of_birth, phone, email, addr
 -- Keep the auto patient-code counter in sync (next new patient would be PAT-0004)
 SELECT setval('seq_patient_code', 3, true);
 
-
--- ---------------------------------------------------------------------------
 -- 4. CASES = one treatment episode in one specialty
 --    John has TWO cases at once: DEN-001 and POD-001
--- ---------------------------------------------------------------------------
 
 -- Dentistry case for John (finished + finance approved)
 INSERT INTO cases (
@@ -144,11 +128,8 @@ INSERT INTO cases (
     '2026-11-28'
 );
 
-
--- ---------------------------------------------------------------------------
 -- 5. CLINICAL RECORDS = visit notes for a case
 --    specialty_data is JSON with dentistry OR podiatry fields
--- ---------------------------------------------------------------------------
 
 -- Dental visit for DEN-001
 INSERT INTO clinical_records (case_id, visit_date, observations, doctor_notes, progress_notes, specialty_data)
@@ -172,11 +153,8 @@ VALUES (
     '{"affected_area":"RIGHT_FOOT","treatment_type":"Physical therapy","gait_assessment":"Antalgic heel-strike on right","pressure_distribution":"Elevated heel peak pressure","mobility_assessment":"Reduced right ankle dorsiflexion"}'::jsonb
 );
 
-
--- ---------------------------------------------------------------------------
 -- 6. TREATMENT PLANS = estimated cost before treatment
 --    200 + 140 = 340 estimate for John
--- ---------------------------------------------------------------------------
 INSERT INTO treatment_plans (case_id, summary, planned_sessions, estimated_cost, approval_status)
 VALUES
 (
@@ -195,10 +173,7 @@ VALUES
     2, 150.00, 'APPROVED'
 );
 
-
--- ---------------------------------------------------------------------------
 -- 7. ATTACHMENT = sample dental file note on John's DEN-001 case
--- ---------------------------------------------------------------------------
 INSERT INTO attachments (patient_id, case_id, category, file_name, description, storage_key, uploaded_by)
 VALUES (
     (SELECT patient_id FROM patients WHERE patient_code = 'PAT-0001'),
@@ -210,11 +185,8 @@ VALUES (
     (SELECT user_id FROM users WHERE username = 'dr.brown')
 );
 
-
--- ---------------------------------------------------------------------------
 -- 8. BUDGETS = money allowed to spend
 --    John overall 500, plus case budgets 200 and 140
--- ---------------------------------------------------------------------------
 INSERT INTO budgets (patient_id, case_id, scope, approved_amount, notes)
 VALUES (
     (SELECT patient_id FROM patients WHERE patient_code = 'PAT-0001'),
@@ -251,11 +223,8 @@ VALUES (
     'Mary Jones care budget'
 );
 
-
--- ---------------------------------------------------------------------------
 -- 9. ACTUAL COSTS = what treatment really cost (type ACTUAL)
 --    180 + 120 = 300 actual for John
--- ---------------------------------------------------------------------------
 INSERT INTO financial_transactions (
     patient_id, case_id, transaction_type, amount, variance_reason,
     transaction_date, notes, created_by_user_id
@@ -264,7 +233,7 @@ INSERT INTO financial_transactions (
     (SELECT case_id FROM cases WHERE case_code = 'DEN-001'),
     'ACTUAL',
     180.00,
-    'Both restorations completed in one visit (−€20 vs estimate).',
+    'Both restorations completed in one visit (-€20 vs estimate).',
     '2026-11-24T12:00:00Z',
     'Dental exam, X-ray, restorations 16 & 17',
     (SELECT user_id FROM users WHERE username = 'dr.brown')
@@ -278,16 +247,13 @@ INSERT INTO financial_transactions (
     (SELECT case_id FROM cases WHERE case_code = 'POD-001'),
     'ACTUAL',
     120.00,
-    'Patient responded after two sessions instead of three (−€20).',
+    'Patient responded after two sessions instead of three (-€20).',
     '2026-11-24T13:00:00Z',
     'Assessment + 2 PT sessions',
     (SELECT user_id FROM users WHERE username = 'dr.wilson')
 );
 
-
--- ---------------------------------------------------------------------------
 -- 10. INVOICES = bills sent to the patient
--- ---------------------------------------------------------------------------
 INSERT INTO invoices (invoice_number, patient_id, case_id, total_amount, status, issued_date, notes, created_by)
 VALUES (
     'INV-2026-0001',
@@ -314,11 +280,8 @@ VALUES (
 
 SELECT setval('seq_invoice_number', 2, true);
 
-
--- ---------------------------------------------------------------------------
 -- 11. PATIENT PAYMENTS = money John paid (type PAYMENT)
---     180 + 70 = 250 paid → 50 still outstanding
--- ---------------------------------------------------------------------------
+--     180 + 70 = 250 paid -> 50 still outstanding
 INSERT INTO financial_transactions (
     patient_id, case_id, invoice_id, transaction_type, amount,
     transaction_date, payment_method, notes, created_by_user_id
@@ -349,12 +312,9 @@ INSERT INTO financial_transactions (
     (SELECT user_id FROM users WHERE username = 'finance')
 );
 
-
--- ---------------------------------------------------------------------------
 -- 12. SPECIALIST PAYMENTS = clinic pays doctors 60% of actuals
 --     Brown: 60% of 180 = 108
 --     Wilson: 60% of 120 = 72
--- ---------------------------------------------------------------------------
 INSERT INTO specialist_payments (
     payment_code, specialist_id, case_id, actual_basis, calculation_type,
     rate_percent, calculated_amount, status, calculated_at,
@@ -397,11 +357,8 @@ INSERT INTO specialist_payments (
 
 SELECT setval('seq_payment_code', 2, true);
 
-
--- ---------------------------------------------------------------------------
 -- 13. APPOINTMENTS = booked visits (+ reminder mock fields)
 --     APT-1005 is the slot used to demo "no double booking"
--- ---------------------------------------------------------------------------
 INSERT INTO appointments (
     appointment_code, patient_id, specialist_id, specialty_id, case_id,
     scheduled_start, duration_minutes, appointment_type, status, notes,
@@ -485,10 +442,7 @@ INSERT INTO appointments (
 
 SELECT setval('seq_appointment_code', 1005, true);
 
-
--- ---------------------------------------------------------------------------
--- 14. AUDIT LOG samples (history that cannot be edited later — trigger)
--- ---------------------------------------------------------------------------
+-- 14. AUDIT LOG samples (history that cannot be edited later - trigger)
 INSERT INTO audit_logs (actor_user_id, entity_type, entity_id, action, details, reason)
 VALUES (
     (SELECT user_id FROM users WHERE username = 'receptionist'),
