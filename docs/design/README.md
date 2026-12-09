@@ -1,6 +1,9 @@
-# Design notes
+# Design docs
 
-- [`erd-diagram.md`](erd-diagram.md) — simplified ER diagram (presentation)
-- [`requirements-analysis.md`](requirements-analysis.md), [`use-cases.md`](use-cases.md), [`domain-model.md`](domain-model.md)
+- `requirements-analysis.md` — users and rules
+- `use-cases.md` — main flows
+- `domain-model.md` — class diagram
+- `erd-diagram.md` — ER diagram
 
-The **authoritative course schema** is [`db/schema.sql`](../../db/schema.sql).
+SQL: `../../db/schema.sql`  
+Seed: `../../db/seed.sql`
