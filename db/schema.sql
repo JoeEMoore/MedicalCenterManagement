@@ -1,9 +1,28 @@
 -- =============================================================================
 -- Medical Center Management System — Course Schema (simplified, FR-complete)
 -- =============================================================================
+-- Relationship legend (FK → parent):
+--   users                ← login accounts / actors (roles on the row)
+--   specialties          ← clinical departments (code e.g. DENTISTRY)
+--   specialists          ← User 1—1 Specialist; Specialist N—1 Specialty
+--   patients             ← people under care (no FK parent)
+--   cases                ← Patient + Specialty + responsible Specialist
+--   clinical_records     ← Case (visit notes + specialty_data JSON)
+--   treatment_plans      ← Case (estimates)
+--   attachments          ← Patient + Case (+ optional uploader User)
+--   appointments         ← Patient + Specialist + Specialty (+ optional Case)
+--   budgets              ← Patient; optional Case when scope = CASE
+--   invoices             ← Patient (+ optional Case / creator User)
+--   financial_transactions ← Patient (+ optional Case / Invoice / creator)
+--   specialist_payments  ← Specialist + Case (+ optional approver User)
+--   record_locks         ← Patient + locking User (one ACTIVE lock per patient)
+--   lock_access_requests ← Patient + requesting User
+--   audit_logs           ← optional actor User (append-only)
+-- =============================================================================
 
 CREATE EXTENSION IF NOT EXISTS pgcrypto;
 
+-- Login accounts. role drives RBAC; no parent table.
 CREATE TABLE users (
     user_id         BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     username        VARCHAR(64)  NOT NULL UNIQUE,
@@ -19,13 +38,15 @@ CREATE TABLE users (
     created_at      TIMESTAMPTZ  NOT NULL DEFAULT now()
 );
 
--- Simple settings (lock lease minutes, etc.)
+-- Key/value config (e.g. lock lease minutes). Standalone.
 CREATE TABLE system_settings (
     setting_key    VARCHAR(64) PRIMARY KEY,
     setting_value  TEXT NOT NULL,
     updated_at     TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
+-- Clinical specialty catalog. code is the short unique id (DENTISTRY, PODIATRY).
+-- case_code_prefix feeds case codes (DEN-001, POD-001). Standalone parent.
 CREATE TABLE specialties (
     specialty_id            BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     code                    VARCHAR(32)  NOT NULL UNIQUE,
@@ -40,6 +61,9 @@ CREATE TABLE specialties (
     is_active               BOOLEAN NOT NULL DEFAULT TRUE
 );
 
+-- Clinician profile: each row is one User practicing one Specialty.
+-- Rel: specialists.user_id      → users.user_id           (1 User : 0..1 Specialist)
+-- Rel: specialists.specialty_id → specialties.specialty_id (N Specialists : 1 Specialty)
 CREATE TABLE specialists (
     specialist_id   BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     user_id         BIGINT NOT NULL UNIQUE REFERENCES users(user_id),
@@ -49,6 +73,8 @@ CREATE TABLE specialists (
 
 CREATE SEQUENCE seq_patient_code START WITH 1 INCREMENT BY 1;
 
+-- Patient demographics. version supports optimistic concurrency with locks.
+-- Standalone parent for cases, appointments, budgets, locks, etc.
 CREATE TABLE patients (
     patient_id             BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     patient_code           VARCHAR(32)  NOT NULL UNIQUE,
@@ -63,6 +89,10 @@ CREATE TABLE patients (
     created_at             TIMESTAMPTZ  NOT NULL DEFAULT now()
 );
 
+-- Concurrent edit lock on a patient record (15-min lease via settings).
+-- Rel: record_locks.patient_id        → patients.patient_id  (N locks history : 1 Patient)
+-- Rel: record_locks.locked_by_user_id → users.user_id        (N locks : 1 User holder)
+-- Partial unique index: at most one ACTIVE lock per patient.
 CREATE TABLE record_locks (
     lock_id            BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     patient_id         BIGINT NOT NULL REFERENCES patients(patient_id) ON DELETE CASCADE,
@@ -79,7 +109,9 @@ CREATE TABLE record_locks (
 CREATE UNIQUE INDEX idx_record_locks_one_active
     ON record_locks(patient_id) WHERE status = 'ACTIVE';
 
--- Lightweight access requests (wait / request access messaging)
+-- Queue entry when someone wants the lock held by another user.
+-- Rel: lock_access_requests.patient_id           → patients.patient_id
+-- Rel: lock_access_requests.requested_by_user_id → users.user_id
 CREATE TABLE lock_access_requests (
     request_id           BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     patient_id           BIGINT NOT NULL REFERENCES patients(patient_id) ON DELETE CASCADE,
@@ -90,6 +122,11 @@ CREATE TABLE lock_access_requests (
     requested_at         TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
+-- One clinical case for a patient in one specialty (e.g. DEN-001, POD-001).
+-- Rel: cases.patient_id                → patients.patient_id       (N Cases : 1 Patient)
+-- Rel: cases.specialty_id              → specialties.specialty_id  (N Cases : 1 Specialty)
+-- Rel: cases.responsible_specialist_id → specialists.specialist_id (N Cases : 1 Specialist)
+-- Rel: cases.finance_approved_by       → users.user_id             (optional approver)
 CREATE TABLE cases (
     case_id                    BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     case_code                  VARCHAR(32) NOT NULL UNIQUE,
@@ -107,6 +144,8 @@ CREATE TABLE cases (
     CHECK (completed_date IS NULL OR completed_date >= opened_date)
 );
 
+-- Visit / clinical note belonging to a case. specialty_data holds dental/podiatry JSON.
+-- Rel: clinical_records.case_id → cases.case_id  (N Records : 1 Case; cascade delete)
 CREATE TABLE clinical_records (
     record_id       BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     case_id         BIGINT NOT NULL REFERENCES cases(case_id) ON DELETE CASCADE,
@@ -118,6 +157,8 @@ CREATE TABLE clinical_records (
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
+-- Planned treatment / cost estimate for a case.
+-- Rel: treatment_plans.case_id → cases.case_id  (N Plans : 1 Case; cascade delete)
 CREATE TABLE treatment_plans (
     plan_id          BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     case_id          BIGINT NOT NULL REFERENCES cases(case_id) ON DELETE CASCADE,
@@ -129,6 +170,10 @@ CREATE TABLE treatment_plans (
     created_at       TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
+-- Clinical file linked to both the patient and the owning case.
+-- Rel: attachments.patient_id  → patients.patient_id  (N Attachments : 1 Patient)
+-- Rel: attachments.case_id     → cases.case_id        (N Attachments : 1 Case)
+-- Rel: attachments.uploaded_by → users.user_id        (optional uploader)
 CREATE TABLE attachments (
     attachment_id   BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     patient_id      BIGINT NOT NULL REFERENCES patients(patient_id) ON DELETE CASCADE,
@@ -144,6 +189,12 @@ CREATE TABLE attachments (
 
 CREATE SEQUENCE seq_appointment_code START WITH 1001 INCREMENT BY 1;
 
+-- Scheduled visit. May optionally link to an existing case.
+-- Rel: appointments.patient_id         → patients.patient_id
+-- Rel: appointments.specialist_id      → specialists.specialist_id
+-- Rel: appointments.specialty_id       → specialties.specialty_id
+-- Rel: appointments.case_id            → cases.case_id            (optional; null on case delete)
+-- Rel: appointments.created_by_user_id → users.user_id            (optional receptionist/admin)
 CREATE TABLE appointments (
     appointment_id      BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     appointment_code    VARCHAR(32) NOT NULL UNIQUE,
@@ -166,6 +217,9 @@ CREATE TABLE appointments (
     created_at          TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
+-- Approved money envelope: PATIENT-wide or CASE-scoped.
+-- Rel: budgets.patient_id → patients.patient_id  (required)
+-- Rel: budgets.case_id    → cases.case_id        (required only when scope = CASE)
 CREATE TABLE budgets (
     budget_id        BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     patient_id       BIGINT NOT NULL REFERENCES patients(patient_id),
@@ -182,6 +236,10 @@ CREATE TABLE budgets (
 
 CREATE SEQUENCE seq_invoice_number START WITH 1 INCREMENT BY 1;
 
+-- Bill issued to a patient, optionally for one case.
+-- Rel: invoices.patient_id → patients.patient_id
+-- Rel: invoices.case_id    → cases.case_id      (optional)
+-- Rel: invoices.created_by → users.user_id      (optional finance user)
 CREATE TABLE invoices (
     invoice_id      BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     invoice_number  VARCHAR(40) NOT NULL UNIQUE,
@@ -196,6 +254,11 @@ CREATE TABLE invoices (
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
+-- Money movement: ACTUAL cost, patient PAYMENT, or REFUND.
+-- Rel: financial_transactions.patient_id         → patients.patient_id
+-- Rel: financial_transactions.case_id            → cases.case_id      (optional)
+-- Rel: financial_transactions.invoice_id         → invoices.invoice_id (optional)
+-- Rel: financial_transactions.created_by_user_id → users.user_id      (optional)
 CREATE TABLE financial_transactions (
     transaction_id      BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     patient_id          BIGINT NOT NULL REFERENCES patients(patient_id),
@@ -217,6 +280,11 @@ CREATE TABLE financial_transactions (
 
 CREATE SEQUENCE seq_payment_code START WITH 1 INCREMENT BY 1;
 
+-- Specialist remuneration calculated from a completed/approved case.
+-- Rel: specialist_payments.specialist_id       → specialists.specialist_id
+-- Rel: specialist_payments.case_id             → cases.case_id
+-- Rel: specialist_payments.approved_by_user_id → users.user_id  (optional finance approver)
+-- Partial unique: one non-cancelled payment row per (case, specialist).
 CREATE TABLE specialist_payments (
     payment_id           BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     payment_code         VARCHAR(32) NOT NULL UNIQUE,
@@ -241,6 +309,8 @@ CREATE UNIQUE INDEX idx_specialist_payments_one_active
     ON specialist_payments(case_id, specialist_id)
     WHERE status <> 'CANCELLED';
 
+-- Append-only security/clinical/finance audit trail.
+-- Rel: audit_logs.actor_user_id → users.user_id  (optional; system events may be null)
 CREATE TABLE audit_logs (
     audit_log_id   BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     actor_user_id  BIGINT REFERENCES users(user_id),
