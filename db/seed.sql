@@ -1,8 +1,21 @@
 -- =============================================================================
--- Seed — John Smith dual-case scenario (Appendix E / F)
+-- Seed — John Smith dual-case demo (Appendix E / F)
 -- Password for all demo users: DemoPass123!
+--
+-- Story to explain:
+--   PAT-0001 John Smith has TWO specialties at once:
+--     DEN-001 (Dr Brown / Dentistry) + POD-001 (Dr Wilson / Podiatry)
+--   Finance numbers for John:
+--     Budget €500 · Estimate €340 · Actual €300 · Paid €250 · Outstanding €50
+--     Specialist pay at 60%: PAY-001 €108, PAY-002 €72
+-- Specialties DENTISTRY / PODIATRY are inserted by schema.sql (not here).
 -- =============================================================================
 
+
+-- -----------------------------------------------------------------------------
+-- 1. Users (login accounts / RBAC roles)
+--    Rel: later linked as specialists, lock holders, finance actors, auditors
+-- -----------------------------------------------------------------------------
 INSERT INTO users (username, email, full_name, password_hash, role) VALUES
     ('receptionist', 'anna.lopez@mcms.local',    'Anna Lopez',        '$2a$10$JfG91BVxnHU1dSI2e/u37OShmzKKw5RoViy.eS6apZ6Zyyish.J8W', 'ADMIN_RECEPTIONIST'),
     ('dr.brown',     'michael.brown@mcms.local', 'Dr. Michael Brown', '$2a$10$JfG91BVxnHU1dSI2e/u37OShmzKKw5RoViy.eS6apZ6Zyyish.J8W', 'DENTIST'),
@@ -10,6 +23,12 @@ INSERT INTO users (username, email, full_name, password_hash, role) VALUES
     ('finance',      'marcus.vance@mcms.local',  'Marcus Vance',      '$2a$10$JfG91BVxnHU1dSI2e/u37OShmzKKw5RoViy.eS6apZ6Zyyish.J8W', 'FINANCE_ACCOUNTANT'),
     ('sysadmin',     'clara.admin@mcms.local',   'Clara Admin',       '$2a$10$JfG91BVxnHU1dSI2e/u37OShmzKKw5RoViy.eS6apZ6Zyyish.J8W', 'SYSTEM_ADMIN');
 
+
+-- -----------------------------------------------------------------------------
+-- 2. Specialists (clinician profiles)
+--    Rel: specialists.user_id → users
+--    Rel: specialists.specialty_id → specialties.code (DENTISTRY / PODIATRY)
+-- -----------------------------------------------------------------------------
 INSERT INTO specialists (user_id, specialty_id, license_number)
 SELECT u.user_id, s.specialty_id, v.license
 FROM (VALUES
@@ -19,6 +38,11 @@ FROM (VALUES
 JOIN users u ON u.username = v.username
 JOIN specialties s ON s.code = v.specialty_code;
 
+
+-- -----------------------------------------------------------------------------
+-- 3. Patients
+--    PAT-0001 = main demo (dual specialty). PAT-0002 / PAT-0003 = extras.
+-- -----------------------------------------------------------------------------
 INSERT INTO patients (patient_code, full_name, date_of_birth, phone, email, address, emergency_contact, medical_notes)
 VALUES
     ('PAT-0001', 'John Smith',  '1985-05-15', '+34 600 000 000', 'john@example.com',
@@ -33,6 +57,15 @@ VALUES
 
 SELECT setval('seq_patient_code', 3, true);
 
+
+-- -----------------------------------------------------------------------------
+-- 4. Cases (one patient can have many specialty cases)
+--    Rel: cases.patient_id → patients
+--    Rel: cases.specialty_id → specialties
+--    Rel: cases.responsible_specialist_id → specialists
+--    Rel: cases.finance_approved_by → users (finance) when approved
+--    John Smith: DEN-001 + POD-001 (both COMPLETED + finance approved)
+-- -----------------------------------------------------------------------------
 INSERT INTO cases (
     case_code, patient_id, specialty_id, responsible_specialist_id, status,
     primary_diagnosis, finance_approved, finance_approved_by, finance_approved_at,
@@ -54,6 +87,12 @@ JOIN users u ON u.username = v.username
 JOIN specialists sp ON sp.user_id = u.user_id
 JOIN users fu ON fu.username = 'finance';
 
+
+-- -----------------------------------------------------------------------------
+-- 5. Clinical records (visit notes + specialty_data JSON)
+--    Rel: clinical_records.case_id → cases
+--    Dental JSON vs podiatry JSON shows specialty isolation in the UI
+-- -----------------------------------------------------------------------------
 INSERT INTO clinical_records (case_id, visit_date, observations, doctor_notes, progress_notes, specialty_data)
 SELECT c.case_id, v.visit::date, v.obs, v.notes, v.progress, v.data::jsonb
 FROM (VALUES
@@ -70,6 +109,12 @@ FROM (VALUES
 ) AS v(case_code, visit, obs, notes, progress, data)
 JOIN cases c ON c.case_code = v.case_code;
 
+
+-- -----------------------------------------------------------------------------
+-- 6. Treatment plans (estimates)
+--    Rel: treatment_plans.case_id → cases
+--    DEN-001 €200 + POD-001 €140 = €340 estimated (Appendix E)
+-- -----------------------------------------------------------------------------
 INSERT INTO treatment_plans (case_id, summary, planned_sessions, estimated_cost, approval_status)
 SELECT c.case_id, v.summary, v.sessions, v.est, 'APPROVED'
 FROM (VALUES
@@ -79,13 +124,26 @@ FROM (VALUES
 ) AS v(case_code, summary, sessions, est)
 JOIN cases c ON c.case_code = v.case_code;
 
--- Sample attachment metadata (file written by seed.js helper if present; storage_key reserved)
+
+-- -----------------------------------------------------------------------------
+-- 7. Attachment metadata (sample X-ray note on DEN-001)
+--    Rel: attachments.patient_id → patients
+--    Rel: attachments.case_id → cases
+--    Rel: attachments.uploaded_by → users (dr.brown)
+-- -----------------------------------------------------------------------------
 INSERT INTO attachments (patient_id, case_id, category, file_name, description, storage_key, uploaded_by)
 SELECT p.patient_id, c.case_id, 'XRAY', 'dental-bitewing-16-17.txt',
        'Illustrative bitewing note for teeth 16 and 17', 'seed-den-001-bitewing.txt', u.user_id
 FROM patients p, cases c, users u
 WHERE p.patient_code = 'PAT-0001' AND c.case_code = 'DEN-001' AND u.username = 'dr.brown';
 
+
+-- -----------------------------------------------------------------------------
+-- 8. Budgets
+--    Rel: budgets.patient_id → patients
+--    Rel: budgets.case_id → cases (only when scope = CASE)
+--    John: PATIENT €500 + CASE DEN €200 + CASE POD €140
+-- -----------------------------------------------------------------------------
 INSERT INTO budgets (patient_id, case_id, scope, approved_amount, notes)
 SELECT p.patient_id, NULL, 'PATIENT', 500.00, 'John Smith overall budget (Appendix E)'
 FROM patients p WHERE p.patient_code = 'PAT-0001';
@@ -103,7 +161,14 @@ INSERT INTO budgets (patient_id, case_id, scope, approved_amount, notes)
 SELECT p.patient_id, NULL, 'PATIENT', 300.00, 'Mary Jones care budget'
 FROM patients p WHERE p.patient_code = 'PAT-0002';
 
--- Actuals with variance reasons
+
+-- -----------------------------------------------------------------------------
+-- 9. Actual costs (ACTUAL transactions) with variance reasons
+--    Rel: financial_transactions.patient_id → patients
+--    Rel: financial_transactions.case_id → cases
+--    Rel: created_by_user_id → users (treating specialist)
+--    Actuals: €180 + €120 = €300
+-- -----------------------------------------------------------------------------
 INSERT INTO financial_transactions (patient_id, case_id, transaction_type, amount, variance_reason, transaction_date, notes, created_by_user_id)
 SELECT p.patient_id, c.case_id, 'ACTUAL', v.amount, v.reason, v.ts::timestamptz, v.notes, u.user_id
 FROM (VALUES
@@ -114,7 +179,13 @@ JOIN patients p ON p.patient_code = v.patient_code
 JOIN cases c ON c.case_code = v.case_code
 JOIN users u ON u.username = v.username;
 
--- Invoices €300 total
+
+-- -----------------------------------------------------------------------------
+-- 10. Invoices (€300 total billed)
+--     Rel: invoices.patient_id → patients
+--     Rel: invoices.case_id → cases
+--     Rel: invoices.created_by → users (finance)
+-- -----------------------------------------------------------------------------
 INSERT INTO invoices (invoice_number, patient_id, case_id, total_amount, status, issued_date, notes, created_by)
 SELECT v.inv, p.patient_id, c.case_id, v.amt, v.status, '2026-11-24'::date, v.notes, fu.user_id
 FROM (VALUES
@@ -127,6 +198,12 @@ JOIN users fu ON fu.username = 'finance';
 
 SELECT setval('seq_invoice_number', 2, true);
 
+
+-- -----------------------------------------------------------------------------
+-- 11. Patient payments (PAYMENT transactions)
+--     Rel: → patients, cases, invoices, users(finance)
+--     Paid €180 + €70 = €250 → outstanding €50 on POD invoice
+-- -----------------------------------------------------------------------------
 INSERT INTO financial_transactions (patient_id, case_id, invoice_id, transaction_type, amount, transaction_date, payment_method, notes, created_by_user_id)
 SELECT p.patient_id, c.case_id, i.invoice_id, 'PAYMENT', v.amount, v.ts::timestamptz, v.method, v.notes, u.user_id
 FROM (VALUES
@@ -138,6 +215,14 @@ JOIN cases c ON c.case_code = v.case_code
 JOIN invoices i ON i.invoice_number = v.inv
 JOIN users u ON u.username = 'finance';
 
+
+-- -----------------------------------------------------------------------------
+-- 12. Specialist payments (60% of actuals — Appendix F)
+--     Rel: specialist_payments.specialist_id → specialists
+--     Rel: specialist_payments.case_id → cases
+--     Rel: approved_by_user_id → users (finance)
+--     PAY-001: 60% × €180 = €108 · PAY-002: 60% × €120 = €72
+-- -----------------------------------------------------------------------------
 INSERT INTO specialist_payments (
     payment_code, specialist_id, case_id, actual_basis, calculation_type, rate_percent,
     calculated_amount, status, calculated_at, approved_by_user_id, approved_at, payment_reference
@@ -155,6 +240,12 @@ JOIN users fu ON fu.username = 'finance';
 
 SELECT setval('seq_payment_code', 2, true);
 
+
+-- -----------------------------------------------------------------------------
+-- 13. Appointments (+ mock reminder fields)
+--     Rel: → patients, specialists, specialties, cases, users(receptionist)
+--     APT-1005 is the slot used in the double-booking / overlap demo
+-- -----------------------------------------------------------------------------
 INSERT INTO appointments (
     appointment_code, patient_id, specialist_id, specialty_id, case_id,
     scheduled_start, duration_minutes, appointment_type, status, notes,
@@ -179,6 +270,11 @@ JOIN users ru ON ru.username = 'receptionist';
 
 SELECT setval('seq_appointment_code', 1005, true);
 
+
+-- -----------------------------------------------------------------------------
+-- 14. Sample audit log rows (append-only; trigger blocks later UPDATE/DELETE)
+--     Rel: audit_logs.actor_user_id → users
+-- -----------------------------------------------------------------------------
 INSERT INTO audit_logs (actor_user_id, entity_type, entity_id, action, details, reason)
 SELECT u.user_id, v.etype, v.eid, v.action, v.details::jsonb, v.reason
 FROM (VALUES
